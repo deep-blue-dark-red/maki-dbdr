@@ -34,7 +34,7 @@ const SECTIONS: &[(&str, &[&str])] = &[
     ),
     (
         "Execution & Control",
-        &["async", "batch", "code_execution", "question"],
+        &["async", "batch", "code_execution", "question", "workflow"],
     ),
     (
         "Agent & Knowledge",
@@ -45,6 +45,7 @@ const SECTIONS: &[(&str, &[&str])] = &[
             "custom_tools",
             "skill",
             "tool_help",
+            "transcript",
         ],
     ),
     ("Web", &["webfetch", "websearch"]),

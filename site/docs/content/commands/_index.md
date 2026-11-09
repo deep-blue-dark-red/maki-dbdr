@@ -56,6 +56,7 @@ Type `/` in the input box to open the command palette.
 | `/sessions` | Browse and switch sessions |
 | `/subtasks` | Browse and search subtasks |
 | `/thinking` | Extended thinking: pick an effort level, or set one directly |
+| `/workflows` | Browse the workflow registry (run, inspect, create) |
 
 ## Sessions
 

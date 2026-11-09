@@ -1,0 +1,784 @@
+{
+  "run_id": "v7-upstream-mining-20261102",
+  "created": "2026-11-02",
+  "spec": "Mine ~/git/maki (upstream main, v0.6.3+24, 166 commits ahead of merge-base 49fda0e5) for good ideas the maki-dbdr fork (V7 branch, 263 commits ahead) should copy. Threads in focus: asyncio, performance, background mode. Critically evaluate divergences (fork async jobs lua plugin vs upstream rich task; fork subtask vs upstream task). Implement low-hanging fruit, commit progressively on V7, document decisions in v7:tagged memories.",
+  "repos": {
+    "fork": "/Users/mcp/git/maki_working (branch V7, == main)",
+    "upstream": "/Users/mcp/git/maki (branch main, v0.6.3-24-ge8bb9d71)",
+    "merge_base": "49fda0e51de5655d358c35c6dfccc20f64c66acd (2026-09-26)",
+    "upstream_ref_in_fork": "FETCH_HEAD (fetched from ~/git/maki main)"
+  },
+  "capabilities": {
+    "worker_model": "zhipuai-coding-plan/glm-5.3-flash",
+    "thinking": "high",
+    "concurrency_cap": 4,
+    "retry_cap": 2
+  },
+  "verification": {
+    "check": "just check",
+    "lint": "just lint",
+    "test": "just test",
+    "scope": "workspace or touched crate"
+  },
+  "assumptions": [
+    "Upstream tag is v0.6.3-24 (user said v0.7.0; v0.7.0 tag exists in list but HEAD describe says v0.6.3-24 - treat HEAD e8bb9d71 as the comparison point)",
+    "FORK.md in fork root is the fork's source of truth; do not violate its 'removed on purpose' list"
+  ],
+  "tasks": [
+    {
+      "id": "R1",
+      "objective": "Compare upstream maki-lua asyncio machinery vs fork plugins/async; score what to copy",
+      "requirement_refs": [
+        "asyncio-thread"
+      ],
+      "depends_on": [],
+      "write_scope": [],
+      "model_tier": "inherit (zhipuai-coding-plan/glm-5.3-flash, thinking high)",
+      "selection_reason": "read-only analysis, structured rubric",
+      "state": "accepted",
+      "attempts": [],
+      "acceptance": [
+        {
+          "id": "R1-a",
+          "criterion": "every upstream async feature mapped to fork status with commit hash + file:line evidence",
+          "check": "coordinator review of JSON report",
+          "expected": ">=5 findings with evidence"
+        }
+      ]
+    },
+    {
+      "id": "R2",
+      "objective": "Compare upstream rich task/subagent system (mailbox registry, background sessions, spend, queueing, deny) vs fork plugins/subtask; score divergences",
+      "requirement_refs": [
+        "asyncio-thread",
+        "background-mode"
+      ],
+      "depends_on": [],
+      "write_scope": [],
+      "model_tier": "inherit",
+      "state": "accepted",
+      "attempts": [],
+      "acceptance": [
+        {
+          "id": "R2-a",
+          "criterion": "architecture diff of both systems + scored copy list",
+          "check": "coordinator review",
+          "expected": "architecture summary + >=6 findings"
+        }
+      ]
+    },
+    {
+      "id": "R3",
+      "objective": "Analyze upstream provider-scripts-to-Lua-plugins refactor + maki migrate providers; evaluate for fork",
+      "requirement_refs": [
+        "providers-thread"
+      ],
+      "depends_on": [],
+      "write_scope": [],
+      "model_tier": "inherit",
+      "state": "accepted",
+      "attempts": [],
+      "acceptance": [
+        {
+          "id": "R3-a",
+          "criterion": "architecture explanation + fork applicability verdict",
+          "check": "coordinator review",
+          "expected": "verdict per sub-feature"
+        }
+      ]
+    },
+    {
+      "id": "R4",
+      "objective": "Audit upstream performance commits against fork current state; find applicable wins",
+      "requirement_refs": [
+        "performance-thread"
+      ],
+      "depends_on": [],
+      "write_scope": [],
+      "model_tier": "inherit",
+      "state": "accepted",
+      "attempts": [],
+      "acceptance": [
+        {
+          "id": "R4-a",
+          "criterion": "each perf commit: what it did, does fork already have it, effort to port",
+          "check": "coordinator review",
+          "expected": ">=5 findings"
+        }
+      ]
+    },
+    {
+      "id": "R5",
+      "objective": "Catalog upstream UX/agent polish features missing in fork (thinking collapse, deny-rule naming, session list --json, notify-rust, etc.)",
+      "requirement_refs": [
+        "ux-thread"
+      ],
+      "depends_on": [],
+      "write_scope": [],
+      "model_tier": "inherit",
+      "state": "accepted",
+      "attempts": [],
+      "acceptance": [
+        {
+          "id": "R5-a",
+          "criterion": "each feature: fork present/absent + port effort",
+          "check": "coordinator review",
+          "expected": ">=8 findings"
+        }
+      ]
+    },
+    {
+      "id": "R6",
+      "objective": "Evaluate upstream MCP oauth https callback + deferred-tool prompt-cache fix + misc fixes for fork",
+      "requirement_refs": [
+        "mcp-thread"
+      ],
+      "depends_on": [],
+      "write_scope": [],
+      "model_tier": "inherit",
+      "state": "accepted",
+      "attempts": [],
+      "acceptance": [
+        {
+          "id": "R6-a",
+          "criterion": "applicability verdict per fix",
+          "check": "coordinator review",
+          "expected": ">=3 findings"
+        }
+      ]
+    },
+    {
+      "id": "SYN",
+      "objective": "Synthesize R1-R6 into scored backlog; select low-hanging fruit wave",
+      "depends_on": [
+        "R1",
+        "R2",
+        "R3",
+        "R4",
+        "R5",
+        "R6"
+      ],
+      "write_scope": [
+        ".maki/orchestration/v7-upstream-mining-20261102/backlog.md"
+      ],
+      "model_tier": "coordinator (self)",
+      "state": "accepted",
+      "attempts": [],
+      "acceptance": [
+        {
+          "id": "SYN-a",
+          "criterion": "scored table + selected implementation tasks",
+          "check": "user-visible report",
+          "expected": "impact/effort/risk per item"
+        }
+      ]
+    },
+    {
+      "id": "DOC",
+      "objective": "Write v7:tagged memories documenting major analyses and decisions",
+      "depends_on": [
+        "SYN"
+      ],
+      "write_scope": [
+        "memory tool notes"
+      ],
+      "model_tier": "coordinator (self)",
+      "state": "accepted",
+      "attempts": [],
+      "acceptance": [
+        {
+          "id": "DOC-a",
+          "criterion": "memories with tag v7 covering each accepted/rejected idea",
+          "check": "memory list",
+          "expected": ">=1 note per major decision"
+        }
+      ],
+      "accepted_refs": [
+        "memory notes v7-* (7 notes)",
+        "FORK.md section commit 52d254f4"
+      ]
+    },
+    {
+      "id": "T1",
+      "objective": "Port 8afd76cd fuzzy_replace linear + tests",
+      "depends_on": [
+        "SYN"
+      ],
+      "write_scope": [
+        "plugins/lib/maki/fuzzy_replace.lua",
+        "plugins/edit/tests/"
+      ],
+      "state": "accepted",
+      "attempts": [],
+      "model_tier": "inherit (glm-5.3-flash high)",
+      "acceptance": [
+        {
+          "id": "T1-a",
+          "criterion": "verbatim post-fix algorithm + upstream tests adapted; edit tests pass",
+          "check": "just check + lua/plugin tests",
+          "expected": "green"
+        }
+      ],
+      "accepted_refs": [
+        "commit b",
+        "commit b",
+        "commit 4",
+        "commit 1",
+        "commit 6",
+        "commit 5",
+        "commit 0",
+        "commit 3"
+      ]
+    },
+    {
+      "id": "T2",
+      "objective": "Port 9c22cc2c deny unanswerable prompts + 0e0557f2 deny-rule reasons",
+      "depends_on": [
+        "SYN"
+      ],
+      "write_scope": [
+        "maki-agent/src/permissions.rs",
+        "maki-agent/src/agent/run.rs",
+        "maki-lua/src/api/agent.rs",
+        "maki-agent tests"
+      ],
+      "state": "accepted",
+      "attempts": [],
+      "model_tier": "inherit",
+      "acceptance": [
+        {
+          "id": "T2-a",
+          "criterion": "unattended subagent prompts denied with guidance; denial names rule+origin; tests",
+          "check": "cargo test -p maki-agent -p maki-lua",
+          "expected": "green"
+        }
+      ],
+      "accepted_refs": [
+        "commit f",
+        "commit e",
+        "commit a",
+        "commit 7",
+        "commit 4",
+        "commit 0",
+        "commit 4",
+        "commit a"
+      ]
+    },
+    {
+      "id": "T3",
+      "objective": "Port 71c3c814+548ef349 anthropic paging + a15c6db8 auth expires_at=0",
+      "depends_on": [
+        "SYN"
+      ],
+      "write_scope": [
+        "maki-providers/src/providers/anthropic/mod.rs",
+        "maki-storage/src/auth.rs"
+      ],
+      "state": "accepted",
+      "attempts": [],
+      "model_tier": "inherit",
+      "acceptance": [
+        {
+          "id": "T3-a",
+          "criterion": "has_more serde default, stuck-cursor guard+dedup, expires_at!=0 never-expires",
+          "check": "cargo test -p maki-providers -p maki-storage",
+          "expected": "green"
+        }
+      ],
+      "accepted_refs": [
+        "commit 7",
+        "commit 5",
+        "commit 9",
+        "commit f",
+        "commit 1",
+        "commit 1",
+        "commit a",
+        "commit 1"
+      ]
+    },
+    {
+      "id": "T4",
+      "objective": "Port safeenv 6b750320 + sleep(0) yield + htmd unblock 571d970b",
+      "depends_on": [
+        "SYN"
+      ],
+      "write_scope": [
+        "maki-lua/src/runtime.rs",
+        "maki-lua/src/api/async.rs",
+        "maki-lua/src/api/text.rs"
+      ],
+      "state": "accepted",
+      "attempts": [],
+      "model_tier": "inherit",
+      "acceptance": [
+        {
+          "id": "T4-a",
+          "criterion": "set_safeenv on plugin envs; async.sleep(0) yields; html_to_markdown off lua thread",
+          "check": "cargo test -p maki-lua",
+          "expected": "green"
+        }
+      ],
+      "accepted_refs": [
+        "commit 3",
+        "commit 2",
+        "commit 5",
+        "commit 5",
+        "commit 0",
+        "commit e",
+        "commit 7",
+        "commit a"
+      ]
+    },
+    {
+      "id": "T5",
+      "objective": "Port b9147e7c doom-loop normalization + 8aa4e812 sync_model compare",
+      "depends_on": [
+        "T2"
+      ],
+      "write_scope": [
+        "maki-agent/src/agent/tool_dispatch.rs",
+        "maki-agent/src/agent/run.rs",
+        "maki-providers Model PartialEq if needed"
+      ],
+      "state": "accepted",
+      "attempts": [],
+      "model_tier": "inherit",
+      "acceptance": [
+        {
+          "id": "T5-a",
+          "criterion": "canonicalized doom-loop hash; full-model compare refreshes compaction limits; tests",
+          "check": "cargo test -p maki-agent",
+          "expected": "green"
+        }
+      ],
+      "accepted_refs": [
+        "commit fce72e4f"
+      ]
+    },
+    {
+      "id": "T6",
+      "objective": "Port 8f4415c5 abs-path writes + dfd90b0d memory hint + affe0f06 append check + bash cwd un-bake",
+      "depends_on": [
+        "SYN"
+      ],
+      "write_scope": [
+        "maki-interpreter/src/runner.rs",
+        "plugins/memory/memory_helpers.lua",
+        "plugins/code_execution/init.lua",
+        "plugins/bash/init.lua"
+      ],
+      "state": "accepted",
+      "attempts": [],
+      "model_tier": "inherit",
+      "acceptance": [
+        {
+          "id": "T6-a",
+          "criterion": "a vs ./a dedup; edit hint; append OSError; bash desc cwd-free",
+          "check": "cargo test -p maki-interpreter + manual grep",
+          "expected": "green"
+        }
+      ],
+      "accepted_refs": [
+        "commit fbc69077"
+      ]
+    },
+    {
+      "id": "T7",
+      "objective": "Port session list --json + just install + killpg warn",
+      "depends_on": [
+        "SYN"
+      ],
+      "write_scope": [
+        "src/cmd/session.rs",
+        "src/cli.rs",
+        "justfile",
+        "maki-agent/src/child_guard.rs",
+        "maki-agent/src/mcp/mod.rs"
+      ],
+      "state": "accepted",
+      "attempts": [],
+      "model_tier": "inherit",
+      "acceptance": [
+        {
+          "id": "T7-a",
+          "criterion": "--json flag prints array; install recipe; killpg failures warned",
+          "check": "just check + grep",
+          "expected": "green"
+        }
+      ],
+      "accepted_refs": [
+        "commit 40b6d274"
+      ]
+    },
+    {
+      "id": "T8",
+      "objective": "Port d54dddd0 per-provider top_p",
+      "depends_on": [
+        "SYN"
+      ],
+      "write_scope": [
+        "maki-config/src/providers.rs",
+        "maki-providers body builders"
+      ],
+      "state": "accepted",
+      "attempts": [],
+      "model_tier": "inherit",
+      "acceptance": [
+        {
+          "id": "T8-a",
+          "criterion": "top_p (0,1] validated, thinking-gated in openai/anthropic, always google; tests",
+          "check": "cargo test -p maki-config -p maki-providers",
+          "expected": "green"
+        }
+      ],
+      "accepted_refs": [
+        "commit d88cfbdd"
+      ]
+    },
+    {
+      "id": "T9",
+      "objective": "Port 7337dc8c SessionTitleChanged autocmd + title in status feed",
+      "depends_on": [
+        "SYN"
+      ],
+      "write_scope": [
+        "maki-ui/src/event_loop.rs",
+        "maki-lua/src/api/autocmd.rs",
+        "plugins/status/"
+      ],
+      "state": "accepted",
+      "attempts": [],
+      "model_tier": "inherit",
+      "acceptance": [
+        {
+          "id": "T9-a",
+          "criterion": "autocmd fires on title diff incl auto-rename; status snapshot carries title",
+          "check": "cargo test -p maki-ui -p maki-lua",
+          "expected": "green"
+        }
+      ],
+      "accepted_refs": [
+        "commit f950f2db"
+      ]
+    },
+    {
+      "id": "T10",
+      "objective": "Port c8553875 draft parking on chat switch",
+      "depends_on": [
+        "SYN"
+      ],
+      "write_scope": [
+        "maki-ui/src/chat.rs",
+        "maki-ui/src/app/mod.rs"
+      ],
+      "state": "accepted",
+      "attempts": [],
+      "model_tier": "inherit",
+      "acceptance": [
+        {
+          "id": "T10-a",
+          "criterion": "draft saved/restored per chat on active switch",
+          "check": "cargo test -p maki-ui",
+          "expected": "green"
+        }
+      ],
+      "accepted_refs": [
+        "commit bb6ab51e"
+      ]
+    },
+    {
+      "id": "T11",
+      "objective": "Port 25b3d512+0c820969 MCP https oauth callback (final state)",
+      "depends_on": [
+        "SYN"
+      ],
+      "write_scope": [
+        "maki-agent/src/mcp/config.rs",
+        "maki-agent/src/mcp/oauth/"
+      ],
+      "state": "accepted",
+      "attempts": [],
+      "model_tier": "inherit",
+      "acceptance": [
+        {
+          "id": "T11-a",
+          "criterion": "callback_scheme=https paste flow; keep fork instructions field",
+          "check": "cargo test -p maki-agent",
+          "expected": "green"
+        }
+      ],
+      "accepted_refs": [
+        "commit d30ec4ea"
+      ]
+    },
+    {
+      "id": "T12",
+      "objective": "Port c18221ed MCP deferred tools (server-mode defer_loading, tool_reference results, supports_deferred_tools gate) - top remaining cache win",
+      "depends_on": [
+        "SYN"
+      ],
+      "write_scope": [
+        "maki-agent/src/mcp/",
+        "maki-providers/src/types.rs",
+        "maki-providers/src/spec.rs",
+        "maki-providers body builders if needed"
+      ],
+      "state": "accepted",
+      "attempts": [],
+      "model_tier": "inherit (glm-5.3-flash high)",
+      "acceptance": [
+        {
+          "id": "T12-a",
+          "criterion": "deferred MCP tools ship definitions every request + tool_reference in results; cache prefix stable across loads; cargo test green",
+          "check": "just check lint test",
+          "expected": "green; revert if not achievable in 2 attempts"
+        }
+      ],
+      "accepted_refs": [
+        "commit e5a38888 (attempt 2 repair after timeout)"
+      ]
+    },
+    {
+      "id": "R7",
+      "objective": "Port contract for 8c4132e7 maki.async.spawn + 824fead9 watchdog slice-kill onto fork's maki-lua",
+      "depends_on": [],
+      "write_scope": [],
+      "model_tier": "inherit (glm-5.3-flash high)",
+      "selection_reason": "read-only analysis of the E3 anchor task",
+      "state": "accepted",
+      "attempts": [],
+      "acceptance": [
+        {
+          "id": "R7-a",
+          "criterion": "api shape + file anchors + risks + tests",
+          "check": "coordinator review",
+          "expected": "port_now verdict with evidence"
+        }
+      ],
+      "accepted_refs": [
+        "fenced JSON in conversation, relayed into D1 prompt"
+      ]
+    },
+    {
+      "id": "R8",
+      "objective": "Re-verify tier-2 backlog items against fork HEAD 52d254f4 (post 15 ports)",
+      "depends_on": [],
+      "write_scope": [],
+      "model_tier": "inherit",
+      "selection_reason": "read-only re-scoring, scopes may have shifted",
+      "state": "accepted",
+      "attempts": [],
+      "acceptance": [
+        {
+          "id": "R8-a",
+          "criterion": "per-item fork_status/evidence/scope/verdict",
+          "check": "coordinator review",
+          "expected": "12 items"
+        }
+      ],
+      "accepted_refs": [
+        "fenced JSON in conversation, synthesized into wave D"
+      ]
+    },
+    {
+      "id": "D1",
+      "objective": "Port 8c4132e7 maki.async.spawn (+SpawnedTask/TaskLifetime/DrainHold) and 824fead9 watchdog slice-kill (Stuck kill, Blame, slice warn) with interpreter/treesitter companions, per R7 contract",
+      "depends_on": [
+        "R7"
+      ],
+      "write_scope": [
+        "maki-lua/src/runtime.rs",
+        "maki-lua/src/api/async.rs",
+        "maki-lua/src/api/mod.rs",
+        "maki-lua/src/api/interpreter.rs",
+        "maki-lua/src/api/treesitter/mod.rs",
+        "maki-agent/src/cancel.rs",
+        "maki-lua/tests/plugin_host.rs",
+        "site/docs/content/lua-api/_index.md"
+      ],
+      "resource_locks": [
+        "maki-lua/src/runtime.rs",
+        "maki-lua/src/api/async.rs",
+        "maki-lua/tests/plugin_host.rs"
+      ],
+      "model_tier": "inherit (glm-5.3-flash high)",
+      "selection_reason": "cross-module concurrent change, high",
+      "state": "accepted",
+      "attempts": [],
+      "acceptance": [
+        {
+          "id": "D1-a",
+          "criterion": "spawn tasks outlive calls, watchdog kills 5s busy-loop naming plugin, reload cancels+revives, drain_barrier not blocked; upstream unit tests adapted",
+          "check": "cargo test -p maki-lua -p maki-agent",
+          "expected": "green"
+        }
+      ],
+      "accepted_refs": [
+        "commit 36dc42bc"
+      ]
+    },
+    {
+      "id": "D2",
+      "objective": "Port 72e73de6: (nil, err) returns instead of throws across maki-lua runtime-failure APIs (base64,fn,fs,json,pack,text,yaml,treesitter/language)",
+      "depends_on": [
+        "R8"
+      ],
+      "write_scope": [
+        "maki-lua/src/api/base64.rs",
+        "maki-lua/src/api/fn.rs",
+        "maki-lua/src/api/fs.rs",
+        "maki-lua/src/api/json.rs",
+        "maki-lua/src/api/pack.rs",
+        "maki-lua/src/api/text.rs",
+        "maki-lua/src/api/yaml.rs",
+        "maki-lua/src/api/treesitter/language.rs",
+        "maki-lua/tests/api_errors.rs (new)"
+      ],
+      "model_tier": "inherit",
+      "selection_reason": "wide but mechanical",
+      "state": "accepted",
+      "attempts": [],
+      "acceptance": [
+        {
+          "id": "D2-a",
+          "criterion": "each API returns nil,err on runtime failure; new test file covers one error path per API; NO writes to plugin_host.rs (locked by D1)",
+          "check": "cargo test -p maki-lua",
+          "expected": "green"
+        }
+      ],
+      "accepted_refs": [
+        "commit 10a9e024"
+      ]
+    },
+    {
+      "id": "D3",
+      "objective": "Port 6db2fe69 Esc-during-user_message fix + de927f2b pauseable Deadline (permission waits don't eat call budget) + 6aa5d82e jiff over humantime",
+      "depends_on": [
+        "R8"
+      ],
+      "write_scope": [
+        "maki-agent/src/agent/hook.rs",
+        "maki-agent/src/agent/run.rs",
+        "maki-agent/src/agent/tool_dispatch.rs",
+        "maki-agent/src/tools/deadline.rs (new)",
+        "maki-agent/src/tools/mod.rs",
+        "maki-lua/src/api/tool.rs",
+        "maki-lua/src/api/util/ctx.rs",
+        "maki-lua/src/api/ui/mod.rs",
+        "Cargo.toml",
+        "maki-agent/Cargo.toml",
+        "maki-lua/Cargo.toml"
+      ],
+      "resource_locks": [
+        "Cargo.toml (root)"
+      ],
+      "model_tier": "inherit",
+      "selection_reason": "merged: shared files run.rs/tools/mod.rs; concurrency+timing semantics",
+      "state": "accepted",
+      "attempts": [],
+      "acceptance": [
+        {
+          "id": "D3-a",
+          "criterion": "cancelled user_message layer drops the message; approval wait pauses deadline; humantime dropped from workspace",
+          "check": "cargo test -p maki-agent -p maki-lua; rg humantime empty",
+          "expected": "green"
+        }
+      ],
+      "accepted_refs": [
+        "commit 06d06762"
+      ]
+    },
+    {
+      "id": "D4",
+      "objective": "Port 31394541 pending_thinking startup race + 6808229d splash tips refresh + 1e290d8b delete current session",
+      "depends_on": [
+        "R8"
+      ],
+      "write_scope": [
+        "maki-ui/src/app/session_state.rs",
+        "maki-ui/src/app/session.rs",
+        "maki-ui/src/app/mod.rs",
+        "maki-ui/src/app/tests.rs",
+        "maki-ui/src/splash.rs",
+        "plugins/sessions/init.lua"
+      ],
+      "model_tier": "inherit",
+      "selection_reason": "small UI/Lua bundle, disjoint from D1-D3",
+      "state": "accepted",
+      "attempts": [],
+      "acceptance": [
+        {
+          "id": "D4-a",
+          "criterion": "thinking set pre-discovery survives clamp; tips reference real fork keys; sessions picker can delete focused session (staged reopen)",
+          "check": "cargo test -p maki-ui + lua sessions tests",
+          "expected": "green"
+        }
+      ],
+      "accepted_refs": [
+        "commit af321915"
+      ]
+    },
+    {
+      "id": "D5",
+      "objective": "Port ad0f7d15 allow deleting completed tasks (task api remove, storage remove_subagent, UiAction, subtask picker keybind+rows)",
+      "depends_on": [
+        "R8"
+      ],
+      "write_scope": [
+        "maki-lua/src/api/task.rs",
+        "maki-storage/src/sessions.rs",
+        "maki-ui/src/app/tasks.rs",
+        "plugins/subtask/picker.lua",
+        "plugins/subtask/picker_rows.lua"
+      ],
+      "model_tier": "inherit",
+      "selection_reason": "self-contained UX completion",
+      "state": "accepted",
+      "attempts": [],
+      "acceptance": [
+        {
+          "id": "D5-a",
+          "criterion": "completed subagent task deletable from picker; storage removes subagent messages; roundtrip test",
+          "check": "cargo test -p maki-lua -p maki-storage -p maki-ui",
+          "expected": "green"
+        }
+      ],
+      "accepted_refs": [
+        "commit ee9833c9"
+      ]
+    },
+    {
+      "id": "V1",
+      "objective": "Independent review of integrated wave D diff: FORK.md compliance, R7 api-shape conformance, test coverage, regressions",
+      "depends_on": [
+        "D1",
+        "D2",
+        "D3",
+        "D4",
+        "D5"
+      ],
+      "write_scope": [
+        ".maki/orchestration/v7-upstream-mining-20261102/tasks/V1/"
+      ],
+      "model_tier": "inherit",
+      "selection_reason": "skill 4.3: independent reviewer for subtle high-consequence claims",
+      "state": "accepted",
+      "attempts": [],
+      "acceptance": [
+        {
+          "id": "V1-a",
+          "criterion": "per-rubric verdicts with file:line evidence, no rubber stamp",
+          "check": "coordinator review",
+          "expected": "pass or actionable findings"
+        }
+      ],
+      "accepted_refs": [
+        "tasks/V1/acceptance-1.md"
+      ]
+    }
+  ],
+  "revision": 7,
+  "run_1_closed": "2026-11-02: waves A/B/C + T12 accepted; 14 commits bb416503..52d254f4 on V7; full suite 7399 passed 0 failed",
+  "resumed": "2026-11-02 run 2: tier-2 backlog; R7/R8 accepted; wave D = D1-D5 + V1; deferred: spend accounting (E4 BackgroundSessions), notify-rust (deps), 4d8d6c95 smol re-exports (locked file), de3176e2+312b92b6 (MSRV 1.89 policy)",
+  "run_2_closed": "2026-11-02: research R7/R8 + waves D1-D5 + V1 accepted; 6 commits 36dc42bc..ba4bc3bd (21 total on V7); full workspace 7461 passed 0 failed (--no-fail-fast, 56 binaries); open concern: loaded_revision_lock flake (3 early fails, 6+ passes since, root cause unconfirmed) + pre-existing bind_pins_requested_port/strips_code_bar_wrap_prefix parallelism flakes; deferred: spend accounting (E4), notify-rust, 4d8d6c95+de3176e2+312b92b6 dep hygiene (MSRV/locks), aeaeb494, plugins/async spawn rewrite"
+}

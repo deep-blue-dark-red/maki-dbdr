@@ -7070,6 +7070,25 @@ function M.tail(text, n)
 function M.cut(view, out, reason, timeout_secs)
 ```
 
+### `require("maki.sandbox_tools")`
+
+```lua
+-- Shared policy for the Python sandbox: which registered tools a script may
+-- call for a given audience, and the preamble every sandboxed run starts
+-- with. code_execution gates the workflow audience behind the session
+-- toggle; the workflow harness passes workflow=true for registered
+-- workflows, the sanctioned context for that grant.
+
+-- Shared predicate so advertised == callable. The interpreter is a calling
+-- convention, not a capability grant: a read-only subagent must not reach
+-- edit/write through Python. `workflow` unlocks the tools reserved for
+-- workflow mode; a caller passing it takes responsibility for that grant.
+function M.interpreter_tools(tools, audience, workflow)
+M.ERROR_PREFIX = ERROR_PREFIX
+M.PREAMBLE = PREAMBLE
+M.PY_IDENTIFIER = PY_IDENTIFIER
+```
+
 ### `require("maki.scroll")`
 
 ```lua

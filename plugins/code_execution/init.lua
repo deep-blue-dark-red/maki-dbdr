@@ -7,6 +7,7 @@ local truncate = require("maki.truncate")
 local ToolView = require("maki.tool_view")
 local output_limits = require("maki.output_limits")
 local partial = require("maki.partial")
+local sandbox = require("maki.sandbox_tools")
 
 local DEFAULT_MAX_OUTPUT_LINES = 2000
 local DEFAULT_MAX_OUTPUT_BYTES = 50 * 1024
@@ -18,39 +19,10 @@ local NO_OUTPUT = "(no output)"
 local SEPARATOR = "──────"
 local CANCELLED_ERR = "cancelled"
 local TIME_LIMIT_SUBSTR = "time limit exceeded"
--- Same marker the batch tool uses for a failed child, so a failure reads the
--- same wherever the model meets it.
-local ERROR_PREFIX = "[ERROR] "
 local ASYNCIO_GATHER = "asyncio.gather"
 local GATHER_HINT = "\n\nHint: `gather(...)` keeps the other results, returning `"
-  .. ERROR_PREFIX
+  .. sandbox.ERROR_PREFIX
   .. "...` for the failed call."
--- `asyncio.gather` cancels its siblings the moment one call raises, throwing away
--- results the model already paid for, so `gather` awaits each call in its own
--- `try` instead. Awaiting one at a time is still concurrent: every call was made
--- before the first await, so they all sit pending and the host dispatches them in
--- one batch. Tasks look like the obvious fix, but monty 0.0.21 fails the whole
--- gather on an external call error rather than raising inside the awaiting task,
--- and a coroutine wrapper is lazy, so a call handed over that way would run alone.
--- Only `RuntimeError` is caught, the shape a failed tool call arrives in; a
--- TypeError from the script itself must still stop the run.
-local PREAMBLE = ([[
-import re
-import asyncio
-import sys
-import os
-import json
-async def gather(*calls):
-    if len(calls) == 1 and isinstance(calls[0], list):
-        calls = calls[0]
-    results = []
-    for c in calls:
-        try:
-            results.append(await c)
-        except RuntimeError as e:
-            results.append('%s' + str(e))
-    return results
-]]):format(ERROR_PREFIX)
 local TOOLS_HEADER = "\n\nAvailable tools (called as Python functions with keyword arguments):\n"
 local WORKFLOW_OFF_NOTE = "\nNot callable: %s\n"
 -- MCP names and schemas already sit in the tool array (or the tool_search
@@ -58,12 +30,11 @@ local WORKFLOW_OFF_NOTE = "\nNot callable: %s\n"
 local MCP_NOTE =
   "\nMCP tools are callable too, with the arguments their definitions declare. Hyphens become underscores (`srv__get-docs` is `srv__get_docs`).\n"
 local CALLABLE_TOOLS_ERR = "cannot list callable tools: "
--- `alias` covers hyphens; what is left is a name no substitution can fix, like
--- a leading digit. Binding it would raise a SyntaxError the model cannot act on.
-local PY_IDENTIFIER = "^[%a_][%w_]*$"
 local WORKFLOW_TOOLS_NOTE =
   "\nWorkflow mode: orchestrate subagents from this script. Await every `subtask(...)` call and use `gather(subtask(...), subtask(...))` for parallel fan-out. Pass `output_schema` to subtask for machine-readable results (a JSON string, parse with `json.loads`).\n"
 local PY_TYPES = { string = "str", integer = "int", boolean = "bool", array = "list" }
+local PREAMBLE = sandbox.PREAMBLE
+local PY_IDENTIFIER = sandbox.PY_IDENTIFIER
 
 local opts = maki.api.register_options(output_limits.extend({
   timeout_secs = {
@@ -164,23 +135,8 @@ for line in content.splitlines():
   },
 }
 
--- Shared predicate for describe and handler so advertised == callable.
--- The interpreter is a calling convention, not a capability grant: a read-only
--- subagent must not reach edit/write through Python.
-local function interpreter_tools(tools, audience, workflow)
-  local out = {}
-  for _, t in ipairs(tools) do
-    local aud = {}
-    for _, a in ipairs(t.audiences) do
-      aud[a] = true
-    end
-    if aud[audience] and (aud.interpreter or (workflow and aud.workflow)) then
-      t.workflow_only = not aud.interpreter
-      out[#out + 1] = t
-    end
-  end
-  return out
-end
+-- interpreter_tools lives in maki.sandbox_tools, shared with the workflow
+-- harness; the describe and handler below call it so advertised == callable.
 
 local function matches_filter(name, dctx)
   if dctx.only then
@@ -233,7 +189,7 @@ local function describe(dctx)
   local has_workflow_only, gated = false, {}
   -- Ask as if workflow were on, then hold back what it would unlock: those
   -- names are listed as not callable, so the model stops trying them.
-  for _, t in ipairs(interpreter_tools(maki.api.get_tools(), dctx.audience, true)) do
+  for _, t in ipairs(sandbox.interpreter_tools(maki.api.get_tools(), dctx.audience, true)) do
     if matches_filter(t.name, dctx) then
       if t.workflow_only and not dctx.workflow then
         gated[#gated + 1] = t.name
@@ -342,7 +298,7 @@ local function handler(input, ctx)
   end
 
   local tools = {}
-  for _, t in ipairs(interpreter_tools(callable, ctx:audience(), ctx:workflow())) do
+  for _, t in ipairs(sandbox.interpreter_tools(callable, ctx:audience(), ctx:workflow())) do
     local bind, name = t.alias or t.name, t.name
     if bind:match(PY_IDENTIFIER) then
       tools[bind] = function(tool_input)

@@ -137,6 +137,7 @@ pub const DEFAULT_BUILTINS: &[&str] = &[
     "view_image",
     "webfetch",
     "websearch",
+    "workflow",
     "write",
 ];
 

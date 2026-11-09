@@ -234,6 +234,7 @@ mod tests {
             id: MakiId::generate(),
             title: title.to_owned(),
             cwd: cwd.to_owned(),
+            created_at: 0,
             updated_at,
             context_size: 0,
         }

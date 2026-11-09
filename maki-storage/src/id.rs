@@ -42,6 +42,14 @@ impl MakiId {
         Self(Uuid::now_v7().into_bytes())
     }
 
+    /// Unix seconds and subsecond nanos embedded by a v7 id; `None` for ids
+    /// without one (legacy v4).
+    pub fn timestamp(&self) -> Option<(u64, u32)> {
+        Uuid::from_bytes(self.0)
+            .get_timestamp()
+            .map(|ts| ts.to_unix())
+    }
+
     pub fn as_bytes(&self) -> &[u8; UUID_BYTES] {
         &self.0
     }
@@ -185,6 +193,18 @@ mod tests {
         let id = MakiId::generate();
         let uuid = Uuid::from_bytes(id.0);
         assert_eq!(uuid.get_version(), Some(uuid::Version::SortRand));
+    }
+
+    #[test]
+    fn timestamp_is_the_v7_unix_time() {
+        let id: MakiId = SAMPLE_HEX.parse().unwrap();
+        assert_eq!(id.timestamp(), Some((1_745_107_766, 385_000_000)));
+    }
+
+    #[test]
+    fn timestamp_is_none_for_v4() {
+        let id: MakiId = "d0f13e3e-8e0e-4d1b-9d5e-4f3c2b1a0f9e".parse().unwrap();
+        assert_eq!(id.timestamp(), None);
     }
 
     #[test]

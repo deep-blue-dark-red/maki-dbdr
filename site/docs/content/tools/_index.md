@@ -7,7 +7,7 @@ group = "Reference"
 
 # Tools
 
-Maki ships with 28 built-in tools in this reference (27 on by default, 1 opt-in via plugin options). Tools marked **opt-in** are off until you enable them under `plugins` in [Configuration](/docs/configuration/).
+Maki ships with 29 built-in tools in this reference (28 on by default, 1 opt-in via plugin options). Tools marked **opt-in** are off until you enable them under `plugins` in [Configuration](/docs/configuration/).
 
 ## File Operations
 
@@ -211,6 +211,21 @@ Ask the user for missing requirements or a decision needed to proceed. Group rel
 |-----------|------|----------|-------------|
 | `questions` | array | yes | List of questions to ask the user |
 
+### `workflow` {#workflow}
+
+Create, run, and retrain registered workflows: named python processes with typed input/output contracts, stored under <config dir>/workflows/<name>/ (workflow.json manifest, README.md, scripts/, tests/cases/, logs/runs.ndjson).
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `action` | string | yes | scaffold, list, show, run, test, or delete |
+| `description` | string | no | One sentence on what the workflow does (scaffold) |
+| `input` | string | no | Run input object, validated against input_schema (run) |
+| `input_schema` | string | no | JSON Schema (root object) the run input must match (scaffold) |
+| `name` | string | no | Workflow name: lowercase letter first, then lowercase letters, digits, - and _ |
+| `output_schema` | string | no | JSON Schema (root object) the returned output must match (scaffold) |
+| `runs` | integer | no | How many recent runs to list (show, default 10) |
+| `timeout_secs` | integer | no | Run budget in seconds, 5..600 (scaffold default 60; run override) |
+
 ## Agent & Knowledge
 
 ### `subtask` {#subtask}
@@ -276,6 +291,18 @@ Show a built-in tool's full description and argument schema. Without a name, lis
 |-----------|------|----------|-------------|
 | `name` | string | no | Tool name to look up; omit to list callable tools |
 
+### `transcript` {#transcript}
+
+Your own earlier output: search it, preview what a ⟦first…last⟧ quote pastes, or list drafts and clips. search: regex over everything you wrote, newest first, each hit tagged with where it is. copy: resolve a quote and show the text; with name, save it so ⟦@name⟧ pastes it later. list: drafts (draft:<path>) and clips (@name).
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `command` | string | yes |  | search: pattern (regex), optional limit. copy: quote, optional name. list: no arguments |
+| `limit` | integer | no | 20 | Most hits to return |
+| `name` | string | no |  | Save the copied text as a clip pasted with ⟦@name⟧ |
+| `pattern` | string | no |  | Regex matched against each line you wrote |
+| `quote` | string | no |  | A ⟦first…last⟧ or ⟦@name⟧ quote, literal text allowed around it |
+
 ## Web
 
 ### `webfetch` {#webfetch}
@@ -296,17 +323,3 @@ Search the web using Exa AI. Today's date is YYYY-MM-DD. Returns titles, URLs, a
 |-----------|------|----------|---------|-------------|
 | `num_results` | integer | no | 8 | Number of results to return |
 | `query` | string | yes |  | Search query |
-
-## Additional tools
-
-### `transcript` {#transcript}
-
-Your own earlier output: search it, preview what a ⟦first…last⟧ quote pastes, or list drafts and clips. search: regex over everything you wrote, newest first, each hit tagged with where it is. copy: resolve a quote and show the text; with name, save it so ⟦@name⟧ pastes it later. list: drafts (draft:<path>) and clips (@name).
-
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `command` | string | yes |  | search: pattern (regex), optional limit. copy: quote, optional name. list: no arguments |
-| `limit` | integer | no | 20 | Most hits to return |
-| `name` | string | no |  | Save the copied text as a clip pasted with ⟦@name⟧ |
-| `pattern` | string | no |  | Regex matched against each line you wrote |
-| `quote` | string | no |  | A ⟦first…last⟧ or ⟦@name⟧ quote, literal text allowed around it |

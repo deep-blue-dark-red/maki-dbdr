@@ -19,7 +19,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::UNIX_EPOCH;
 
 use tracing::{info, warn};
-use uuid::Uuid;
 
 use crate::id::{MakiId, MakiIdParseError};
 use crate::paths::canonical_key;
@@ -462,6 +461,8 @@ pub struct SessionSummary {
     pub id: MakiId,
     pub title: String,
     pub cwd: String,
+    /// Unix seconds, from the v7 id when it has one and the header otherwise.
+    pub created_at: u64,
     pub updated_at: u64,
     pub context_size: u32,
 }
@@ -649,6 +650,8 @@ struct LegacyHeader {
     id: MakiId,
     title: String,
     cwd: String,
+    #[serde(default)]
+    created_at: u64,
     updated_at: u64,
 }
 
@@ -1556,8 +1559,7 @@ fn latest_id_in(cwd: &str, dir: &Path) -> Result<Option<MakiId>, SessionError> {
 }
 
 fn session_time(session_id: &str) -> Option<(u64, u32)> {
-    let id: MakiId = session_id.parse().ok()?;
-    Some(Uuid::from_bytes(*id.as_bytes()).get_timestamp()?.to_unix())
+    session_id.parse::<MakiId>().ok()?.timestamp()
 }
 
 /// Claims `session` as `cwd`'s newest and files its log into the readable
@@ -1830,6 +1832,7 @@ struct JsonlHeader {
     v: u32,
     id: MakiId,
     cwd: String,
+    created_at: u64,
 }
 
 #[derive(Deserialize)]
@@ -1861,6 +1864,7 @@ struct ScannedHeader {
     id: MakiId,
     cwd: String,
     title: String,
+    created_at: u64,
     updated_at: u64,
     #[serde(default)]
     context_size: u32,
@@ -1920,6 +1924,7 @@ fn scan_headers(cwd: Option<&str>, dir: &Path) -> Result<Vec<SessionSummary>, St
                 id: h.id,
                 title: normalize_title(&h.title),
                 cwd: h.cwd.clone(),
+                created_at: h.id.timestamp().map_or(h.created_at, |(secs, _)| secs),
                 updated_at: h.updated_at,
                 context_size: h.context_size,
             });
@@ -1957,6 +1962,7 @@ fn scan_jsonl_header(path: &Path) -> Option<ScannedHeader> {
         id: header.id,
         cwd: header.cwd,
         title,
+        created_at: header.created_at,
         updated_at,
         context_size,
     })
@@ -2001,6 +2007,7 @@ fn scan_legacy_header(path: &Path) -> Option<ScannedHeader> {
         id: h.id,
         cwd: h.cwd,
         title: h.title,
+        created_at: h.created_at,
         updated_at: h.updated_at,
         context_size: 0,
     })
@@ -4564,6 +4571,40 @@ mod tests {
         let list = TestSession::list_in("/project", dir).unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].title, DEFAULT_TITLE);
+    }
+
+    #[test]
+    fn scan_takes_creation_time_from_v7_id() {
+        const ID: &str = "01965087-4c71-7f00-8000-000000000000";
+        const HEADER_CREATED_AT: u64 = 7;
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let id: MakiId = ID.parse().unwrap();
+        let header = serde_json::json!({
+            "t": "header", "v": 2, "id": id, "model": "m",
+            "cwd": "/project", "created_at": HEADER_CREATED_AT
+        });
+        fs::write(jsonl_path(dir, id), format!("{header}\n")).unwrap();
+
+        let list = TestSession::list_in("/project", dir).unwrap();
+        assert_eq!(list[0].created_at, 1_745_107_766);
+    }
+
+    #[test]
+    fn scan_falls_back_to_header_creation_time_for_v4_id() {
+        const ID: &str = "d0f13e3e-8e0e-4d1b-9d5e-4f3c2b1a0f9e";
+        const HEADER_CREATED_AT: u64 = 1_700_000_000;
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let id: MakiId = ID.parse().unwrap();
+        let header = serde_json::json!({
+            "t": "header", "v": 2, "id": id, "model": "m",
+            "cwd": "/project", "created_at": HEADER_CREATED_AT
+        });
+        fs::write(jsonl_path(dir, id), format!("{header}\n")).unwrap();
+
+        let list = TestSession::list_in("/project", dir).unwrap();
+        assert_eq!(list[0].created_at, HEADER_CREATED_AT);
     }
 
     #[test]

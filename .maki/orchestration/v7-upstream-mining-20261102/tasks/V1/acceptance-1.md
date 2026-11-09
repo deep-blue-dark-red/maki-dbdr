@@ -1,0 +1,5 @@
+# V1 acceptance 1 — ACCEPTED
+- Independent reviewer, adversarial rubric (10 criteria), all verdicts cited file:line; overall PASS.
+- must_fix (ast_grep nil-id guard) repaired by coordinator and re-verified (stylua, spec suite).
+- nice_to_fix: bash hardened form (DONE in repair), hooks doc (moot — regenerated), file_picker test hunk (omitted, recorded), splash TASKS_KEY from config (recorded follow-up).
+- OPEN CONCERN (unresolved, not blocking): loaded_revision_lock_protects_modules_read_after_startup failed 3/3 early full-workspace runs (assert "an unloaded stale revision can be pruned" — prune skipped a dir whose flock should be released; guard is pure-Rust Arc, dropped synchronously before the unload reply, no Lua-side storage). 6 consecutive passes after an unrelated one-line test edit; passes standalone, whole-crate, workspace-build+single-binary, under CPU load, and after forced recompile; base 52d254f4 full-workspace green (n=1). Root cause unconfirmed — timing-sensitive, most plausibly prune's exclusive package_lock racing a lingering drop under scheduler starvation. Documented in memory v7-run2-flake; watch on next full runs.

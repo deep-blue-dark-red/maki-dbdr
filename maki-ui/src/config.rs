@@ -372,7 +372,9 @@ mod tests {
         for key in PARSABLE_KEYS {
             let commented = format!("# {key}");
             assert!(
-                DEFAULT_USER_CONFIG.lines().any(|l| l.trim_start().starts_with(&commented)),
+                DEFAULT_USER_CONFIG
+                    .lines()
+                    .any(|l| l.trim_start().starts_with(&commented)),
                 "template is missing {key}",
             );
         }
@@ -386,7 +388,10 @@ mod tests {
         let settings = load_config();
 
         assert_eq!(fs::read_to_string(&path).unwrap(), DEFAULT_USER_CONFIG);
-        assert_eq!(settings.show_system_prompt, UserSettings::default().show_system_prompt);
+        assert_eq!(
+            settings.show_system_prompt,
+            UserSettings::default().show_system_prompt
+        );
 
         // Restore defaults for later tests sharing this thread's config file.
         UserSettings::default().save();
