@@ -345,11 +345,12 @@ impl OpenAi {
                 auth::refresh_tokens,
             ) {
                 Ok(fresh) => auth::build_oauth_resolved(&fresh),
-                Err(e) => {
-                    warn!(error = %e, "OpenAI OAuth refresh failed, clearing stale tokens");
+                Err(e) if e.is_credential_rejection() => {
+                    warn!(error = %e, "OpenAI OAuth refresh rejected, clearing stale tokens");
                     let _ = maki_storage::auth::delete_tokens(&storage, auth::PROVIDER);
                     Err(e)
                 }
+                Err(e) => Err(e),
             }
         })
         .await?;
@@ -468,7 +469,7 @@ fn parse_usage(response: &str) -> Result<ProviderUsage, AgentError> {
 }
 
 fn resolve_openai_base_url() -> Option<String> {
-    let config = maki_config::providers::ProvidersConfig::load();
+    let config = maki_config::providers::ProvidersConfig::load_or_default();
     maki_config::providers::configured_base_url(super::SLUG, config.get(super::SLUG))
 }
 

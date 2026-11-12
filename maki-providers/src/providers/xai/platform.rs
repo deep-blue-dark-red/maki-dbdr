@@ -90,12 +90,13 @@ impl Xai {
                 auth::refresh_tokens,
             ) {
                 Ok(fresh) => auth::build_oauth_resolved(&fresh),
-                Err(e) => {
-                    warn!(error = %e, "xAI OAuth refresh failed, clearing stale tokens");
+                Err(e) if e.is_credential_rejection() => {
+                    warn!(error = %e, "xAI OAuth refresh rejected, clearing stale tokens");
                     let _ = maki_storage::auth::delete_tokens(&storage, auth::PROVIDER);
                     catalog::invalidate();
                     Err(e)
                 }
+                Err(e) => Err(e),
             }
         })
         .await?;

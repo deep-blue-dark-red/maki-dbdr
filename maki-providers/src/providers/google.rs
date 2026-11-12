@@ -25,7 +25,7 @@ use crate::{
 
 use super::{
     KeyHeader, KeyPool, KeyRotation, ResolvedAuth, SseLine, http_client, key_rotation,
-    next_sse_event_spaced, sort_models,
+    next_sse_event_spaced, sort_models, sse_error_sniff,
 };
 
 pub(crate) const SLUG: &str = "google";
@@ -102,7 +102,7 @@ fn create_with_auth(
 inventory::submit!(SPEC.config_row());
 
 fn resolve_google_base_url() -> Option<String> {
-    let config = maki_config::providers::ProvidersConfig::load();
+    let config = maki_config::providers::ProvidersConfig::load_or_default();
     maki_config::providers::resolve_base_url(SLUG, config.get(SLUG))
 }
 
@@ -535,6 +535,15 @@ struct SseUsageMetadata {
 struct SseResponse {
     candidates: Option<Vec<SseCandidate>>,
     usage_metadata: Option<SseUsageMetadata>,
+    prompt_feedback: Option<SsePromptFeedback>,
+}
+
+/// A blocked prompt arrives as a 200 SSE frame with `promptFeedback.blockReason`
+/// and no candidates; surfacing it beats ending the turn "Ok" but empty.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SsePromptFeedback {
+    block_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -605,6 +614,10 @@ async fn parse_sse(
             continue;
         };
 
+        if let Some(err) = sse_error_sniff(&data) {
+            return Err(err);
+        }
+
         let chunk: SseResponse = match serde_json::from_str(&data) {
             Ok(c) => c,
             Err(e) => {
@@ -612,6 +625,14 @@ async fn parse_sse(
                 continue;
             }
         };
+
+        if let Some(feedback) = chunk.prompt_feedback
+            && let Some(reason) = feedback.block_reason
+        {
+            return Err(AgentError::Config {
+                message: format!("prompt blocked by provider safety filters: {reason}"),
+            });
+        }
 
         if let Some(meta) = chunk.usage_metadata {
             usage.input = meta.prompt_token_count;

@@ -652,7 +652,9 @@ impl Provider for Bedrock {
                         body.read(&mut read_buf).await?
                     };
                     if n == 0 {
-                        break;
+                        // A `message_stop` frame returns below; reaching EOF
+                        // without one means the response was cut off mid-flight.
+                        return Err(AgentError::StreamTruncated);
                     }
                     frame_buf.extend_from_slice(&read_buf[..n]);
 
@@ -688,8 +690,6 @@ impl Provider for Bedrock {
                         }
                     }
                 }
-
-                Ok(parser.finish())
             }
             .await;
 

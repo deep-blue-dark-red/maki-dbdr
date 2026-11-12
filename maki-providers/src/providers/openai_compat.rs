@@ -10,7 +10,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use tracing::{debug, warn};
 
-use super::{ResolvedAuth, SseLine, next_sse_event, sort_models, sse_error};
+use super::{ResolvedAuth, SseLine, next_sse_event, sort_models, sse_error_sniff};
 use crate::model::Model;
 use crate::{
     AgentError, ContentBlock, Message, ProviderEvent, Role, StopReason, StreamResponse, TokenUsage,
@@ -66,7 +66,7 @@ impl OpenAiCompatProvider {
         let resolved_base_url = if config.slug.is_empty() {
             None
         } else {
-            let providers = maki_config::providers::ProvidersConfig::load();
+            let providers = maki_config::providers::ProvidersConfig::load_or_default();
             maki_config::providers::configured_base_url(config.slug, providers.get(config.slug))
         };
         Ok(Self {
@@ -647,6 +647,7 @@ pub async fn parse_sse(
     let mut stop_reason: Option<StopReason> = None;
     let mut upstream = crate::Upstream::default();
     let mut is_first_content = true;
+    let mut saw_done = false;
     let mut deadline = Instant::now() + stream_timeout;
 
     while let Some(line) = next_sse_event(&mut lines, &mut deadline, stream_timeout).await? {
@@ -655,10 +656,11 @@ pub async fn parse_sse(
         };
 
         if data == STREAM_DONE {
+            saw_done = true;
             break;
         }
 
-        if let Some(err) = sse_error(&data) {
+        if let Some(err) = sse_error_sniff(&data) {
             return Err(err);
         }
 
@@ -805,6 +807,14 @@ pub async fn parse_sse(
         }
     }
 
+    // EOF with neither `data: [DONE]` nor a `finish_reason` means the response
+    // was cut off mid-flight; a half-streamed tool call must not run with
+    // whatever arguments survived. Some compatible backends close right after
+    // the finishing chunk, so the sentinel alone cannot be required.
+    if !saw_done && stop_reason.is_none() {
+        return Err(AgentError::StreamTruncated);
+    }
+
     let mut content_blocks: Vec<ContentBlock> = Vec::new();
 
     if !reasoning_text.is_empty() {
@@ -910,6 +920,35 @@ data: [DONE]\n";
     fn default_model_parser_vision_flag(m: Value, expected: Option<bool>) {
         let info = OpenAiCompatProvider::default_model_parser(&m).unwrap();
         assert_eq!(info.supports_vision, expected);
+    }
+
+    #[test]
+    fn parse_sse_errors_on_eof_without_done() {
+        smol::block_on(async {
+            let sse = "\
+data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n";
+
+            let (tx, _rx) = flume::unbounded();
+            let err = parse_sse(Cursor::new(sse.as_bytes()), &tx, TEST_STREAM_TIMEOUT)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, AgentError::StreamTruncated));
+        })
+    }
+
+    #[test]
+    fn parse_sse_accepts_eof_after_finish_reason_without_done() {
+        smol::block_on(async {
+            let sse = "\
+data: {\"choices\":[{\"delta\":{\"content\":\"whole\"}}]}\n\
+data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n";
+
+            let (tx, _rx) = flume::unbounded();
+            let resp = parse_sse(Cursor::new(sse.as_bytes()), &tx, TEST_STREAM_TIMEOUT)
+                .await
+                .unwrap();
+            assert_eq!(resp.stop_reason, Some(StopReason::EndTurn));
+        })
     }
 
     #[test]

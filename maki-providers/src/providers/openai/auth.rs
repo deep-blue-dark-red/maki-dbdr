@@ -262,11 +262,16 @@ pub(crate) fn refresh_tokens(tokens: &OAuthTokens) -> Result<OAuthTokens, AgentE
         message: format!("OpenAI token refresh: {e}"),
     })?;
 
-    if resp.status().as_u16() != 200 {
+    let status = resp.status().as_u16();
+    if status != 200 {
         let body_text = resp.text().unwrap_or_else(|_| "unknown error".into());
-        return Err(AgentError::Config {
-            message: format!("OpenAI token refresh failed: {body_text}"),
-        });
+        // `Api` carries the endpoint status so `is_credential_rejection` can
+        // tell a dead refresh token from an outage; transport errors stay
+        // `Config`, which never reads as a rejection.
+        return Err(AgentError::api(
+            status,
+            format!("OpenAI token refresh failed: {body_text}"),
+        ));
     }
 
     let body_text = resp.text()?;
@@ -303,9 +308,13 @@ pub fn resolve(dir: &StateDir) -> Result<ResolvedAuth, AgentError> {
                 debug!("using OpenAI OAuth authentication (refreshed)");
                 return build_oauth_resolved(&fresh);
             }
-            Err(e) => {
-                warn!(error = %e, "OpenAI OAuth refresh failed, clearing stale tokens");
+            Err(e) if e.is_credential_rejection() => {
+                warn!(error = %e, "OpenAI OAuth refresh rejected, clearing stale tokens");
                 delete_tokens(dir, PROVIDER).ok();
+            }
+            Err(e) => {
+                warn!(error = %e, "OpenAI OAuth refresh failed; keeping tokens for another attempt");
+                return Err(e);
             }
         }
     }

@@ -164,9 +164,13 @@ pub(crate) fn refresh_tokens(tokens: &OAuthTokens) -> Result<OAuthTokens, AgentE
     );
     let (status, body_text) = post_form(TOKEN_URL, &form_body, TOKEN_EXCHANGE_TIMEOUT)?;
     if status != 200 {
-        return Err(AgentError::Config {
-            message: format!("xAI token refresh failed ({status}): {body_text}"),
-        });
+        // `Api` carries the endpoint status so `is_credential_rejection` can
+        // tell a rotated-away refresh token from an outage; transport errors
+        // stay `Config`, which never reads as a rejection.
+        return Err(AgentError::api(
+            status,
+            format!("xAI token refresh failed: {body_text}"),
+        ));
     }
     let token_resp: TokenResponse = serde_json::from_str(&body_text)?;
     into_oauth_tokens(token_resp, Some(tokens.refresh.clone()))
@@ -217,10 +221,14 @@ pub fn resolve(dir: &StateDir) -> Result<ResolvedAuth, AgentError> {
                 debug!("using xAI OAuth authentication (refreshed)");
                 return build_oauth_resolved(&fresh);
             }
-            Err(e) => {
-                warn!(error = %e, "xAI OAuth refresh failed, clearing stale tokens");
+            Err(e) if e.is_credential_rejection() => {
+                warn!(error = %e, "xAI OAuth refresh rejected, clearing stale tokens");
                 delete_tokens(dir, PROVIDER).ok();
                 catalog::invalidate();
+            }
+            Err(e) => {
+                warn!(error = %e, "xAI OAuth refresh failed; keeping tokens for another attempt");
+                return Err(e);
             }
         }
     }

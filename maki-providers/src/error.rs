@@ -29,6 +29,7 @@ const OPENAI_LIMIT: &str = "maximum context length is ";
 const CONNECT_FAILED_MESSAGE: &str =
     "could not connect, check the server is running and the base URL is correct";
 const NETWORK_ERROR_MESSAGE: &str = "connection error, check your network";
+const OAUTH_DEAD_CREDENTIAL_CODES: [&str; 2] = ["invalid_grant", "invalid_client"];
 /// The request field a server names when it refuses reasoning summaries. Every
 /// Responses implementation spells the rejection with a different `code`, so
 /// the field is the only stable part of the answer.
@@ -128,6 +129,8 @@ pub enum AgentError {
     Cancelled,
     #[error("stream timed out after {secs}s of inactivity")]
     Timeout { secs: u64 },
+    #[error("stream ended before its completion event")]
+    StreamTruncated,
     #[error("compaction returned no summary")]
     EmptySummary,
 }
@@ -165,6 +168,9 @@ impl AgentError {
             Self::Io(e) if e.kind() == io::ErrorKind::ConnectionRefused => Some(RetryKind::Connect),
             Self::Io(_) | Self::Http(_) => Some(RetryKind::Transient),
             Self::Timeout { .. } => Some(RetryKind::Timeout),
+            // Output may already be partially on the bill, same pricing as a
+            // stream that went quiet.
+            Self::StreamTruncated => Some(RetryKind::Timeout),
             Self::Api { .. }
             | Self::Config { .. }
             | Self::Tool { .. }
@@ -178,6 +184,25 @@ impl AgentError {
 
     pub fn is_retryable(&self) -> bool {
         self.retry_kind().is_some()
+    }
+
+    /// A token-endpoint rejection saying the credentials themselves are dead:
+    /// a 401, or a 400 naming `invalid_grant` / `invalid_client`. Anything
+    /// else (a WAF 403, a wrong URL, a malformed request, an outage) says
+    /// nothing about the tokens. Only a rejection may discard stored OAuth
+    /// tokens.
+    pub fn is_credential_rejection(&self) -> bool {
+        match self {
+            Self::Api { status: 401, .. } => true,
+            Self::Api {
+                status: 400,
+                message,
+                ..
+            } => OAUTH_DEAD_CREDENTIAL_CODES
+                .iter()
+                .any(|code| message.contains(code)),
+            _ => false,
+        }
     }
 
     /// Refused for size, either cause.
@@ -358,6 +383,7 @@ impl AgentError {
             Self::Http(e) if is_connect_failure(e) => CONNECT_FAILED_MESSAGE.into(),
             Self::Http(_) => NETWORK_ERROR_MESSAGE.into(),
             Self::Timeout { .. } => "stream timed out, retrying".into(),
+            Self::StreamTruncated => "stream cut off by the provider, retrying".into(),
             Self::HttpRequest(e) => format!("request error: {e}"),
             Self::Json(_) => "received an invalid response from the API".into(),
             Self::Channel => "internal error, try again".into(),

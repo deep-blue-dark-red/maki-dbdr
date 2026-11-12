@@ -316,7 +316,7 @@ fn usage_eligible(auth: &super::ResolvedAuth, configured_override: Option<&str>)
 }
 
 fn resolve_anthropic_base_url() -> Option<String> {
-    let config = maki_config::providers::ProvidersConfig::load();
+    let config = maki_config::providers::ProvidersConfig::load_or_default();
     maki_config::providers::resolve_base_url("anthropic", config.get("anthropic"))
 }
 
@@ -612,6 +612,7 @@ pub(crate) async fn parse_sse(
     let mut lines = reader.lines();
     let mut parser = shared::EventParser::new();
     let mut current_event = String::new();
+    let mut stopped = false;
     let mut deadline = Instant::now() + stream_timeout;
 
     while let Some(line) = next_sse_event_spaced(&mut lines, &mut deadline, stream_timeout).await? {
@@ -629,8 +630,15 @@ pub(crate) async fn parse_sse(
             .await?
             .is_break()
         {
+            stopped = true;
             break;
         }
+    }
+
+    // EOF without `message_stop` means the response was cut off mid-flight; a
+    // half-streamed `input_json_delta` must not run as a tool call.
+    if !stopped {
+        return Err(AgentError::StreamTruncated);
     }
 
     Ok(parser.finish())
@@ -936,7 +944,10 @@ event: content_block_stop\n\
 data: {\"type\":\"content_block_stop\"}\n\
 \n\
 event: message_delta\n\
-data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n";
+data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\
+\n\
+event: message_stop\n\
+data: {\"type\":\"message_stop\"}\n";
 
             let (tx, rx) = flume::unbounded();
             let resp = parse_sse(mock_response(sse_data.as_bytes()), &tx, TEST_STREAM_TIMEOUT)
@@ -1240,6 +1251,24 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n";
     }
 
     #[test]
+    fn parse_sse_errors_on_eof_without_message_stop() {
+        smol::block_on(async {
+            let sse_data = "\
+event: message_start\n\
+data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\
+\n\
+event: content_block_delta\n\
+data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n";
+
+            let (tx, _rx) = flume::unbounded();
+            let err = parse_sse(mock_response(sse_data.as_bytes()), &tx, TEST_STREAM_TIMEOUT)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, AgentError::StreamTruncated));
+        })
+    }
+
+    #[test]
     fn parse_sse_malformed_tool_json_yields_empty_object() {
         smol::block_on(async {
             let sse_data = "\
@@ -1256,7 +1285,10 @@ event: content_block_stop\n\
 data: {\"type\":\"content_block_stop\"}\n\
 \n\
 event: message_delta\n\
-data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":1}}\n";
+data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":1}}\n\
+\n\
+event: message_stop\n\
+data: {\"type\":\"message_stop\"}\n";
 
             let (tx, _rx) = flume::unbounded();
             let resp = parse_sse(mock_response(sse_data.as_bytes()), &tx, TEST_STREAM_TIMEOUT)
@@ -1302,7 +1334,10 @@ event: content_block_stop\n\
 data: {\"type\":\"content_block_stop\"}\n\
 \n\
 event: message_delta\n\
-data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n";
+data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\
+\n\
+event: message_stop\n\
+data: {\"type\":\"message_stop\"}\n";
 
             let (tx, rx) = flume::unbounded();
             let resp = parse_sse(mock_response(sse_data), &tx, TEST_STREAM_TIMEOUT)
@@ -1351,7 +1386,10 @@ event: content_block_stop\n\
 data: {\"type\":\"content_block_stop\"}\n\
 \n\
 event: message_delta\n\
-data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n";
+data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\
+\n\
+event: message_stop\n\
+data: {\"type\":\"message_stop\"}\n";
 
             let (tx, _rx) = flume::unbounded();
             let resp = parse_sse(mock_response(sse_data), &tx, TEST_STREAM_TIMEOUT)

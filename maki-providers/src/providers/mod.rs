@@ -49,6 +49,7 @@ pub(crate) mod zai;
 const LOW_SPEED_BYTES_PER_SEC: u32 = 1;
 const UNMAPPED_SSE_ERROR_STATUS: u16 = 400;
 const EMPTY_SSE_ERROR_MESSAGE: &str = "provider sent an error frame with no detail";
+const SSE_ERROR_KEY: &str = "\"error\"";
 const UNAUTHORIZED_STATUS: u16 = 401;
 const AUTHORIZATION_HEADER: &str = "authorization";
 const BEARER_PREFIX: &str = "Bearer ";
@@ -157,7 +158,7 @@ impl ResolvedAuth {
             headers,
             config_headers: Vec::new(),
         };
-        if let Some(def) = maki_config::providers::ProvidersConfig::load().get(slug) {
+        if let Some(def) = maki_config::providers::ProvidersConfig::load_or_default().get(slug) {
             auth.apply_config_headers(slug, &def.headers)?;
         }
         Ok(auth)
@@ -368,6 +369,17 @@ pub(crate) fn sse_error(data: &str) -> Option<AgentError> {
     let ev = serde_json::from_str::<SseErrorPayload>(data).ok()?;
     warn!(error_type = %ev.error.r#type, message = %ev.error.message, "SSE error in stream");
     Some(ev.into_agent_error())
+}
+
+/// The sniff untagged error frames call per chunk. Only data mentioning the
+/// `"error"` key can be one, so the hot per-chunk path pays a substring scan
+/// instead of a full `SseErrorPayload` parse that fails on every normal chunk.
+pub(crate) fn sse_error_sniff(data: &str) -> Option<AgentError> {
+    if data.contains(SSE_ERROR_KEY) {
+        sse_error(data)
+    } else {
+        None
+    }
 }
 
 pub(crate) async fn next_sse_line<R: AsyncBufRead + Unpin>(
@@ -727,7 +739,7 @@ impl KeyPool {
     }
 
     fn key_from_config(slug: &str) -> Option<String> {
-        maki_config::providers::ProvidersConfig::load()
+        maki_config::providers::ProvidersConfig::load_or_default()
             .get(slug)
             .and_then(|d| d.api_key.clone())
     }
