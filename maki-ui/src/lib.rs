@@ -107,6 +107,7 @@ pub enum RunOutcome {
 
 pub fn run(params: EventLoopParams, initial_prompt: Option<String>) -> Result<RunOutcome> {
     let report = {
+        terminal::install_panic_hook();
         let (_guard, mut terminal) = terminal::TerminalGuard::init()?;
         color_compat::init();
         let el = event_loop::EventLoop::new(&mut terminal, params)?;

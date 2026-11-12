@@ -2,6 +2,8 @@ use shell_words::split;
 use std::io::{Write, stdout};
 use std::path::Path;
 use std::process::{Command as ProcessCommand, Stdio};
+use std::sync::OnceLock;
+use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
 use color_eyre::Result;
@@ -324,6 +326,28 @@ fn teardown() {
     terminal::disable_raw_mode().ok();
     stdout().execute(LeaveAlternateScreen).ok();
     stdout().flush().ok();
+}
+
+/// Panics while the alternate screen is up are otherwise invisible: the
+/// default hook writes to stderr mid-frame and the unwind restore wipes it.
+/// Installed once per process, from the thread that owns the terminal; a
+/// panic there first tears the terminal down, so the chained hook's message
+/// lands on the real screen. Panics on any other thread (tool tasks, the
+/// highlight and image pools) are caught and survived, so they must leave the
+/// live screen alone. Safe outside a session too — every teardown step is
+/// `.ok()`-guarded.
+pub(crate) fn install_panic_hook() {
+    static UI_THREAD: OnceLock<ThreadId> = OnceLock::new();
+    if UI_THREAD.set(thread::current().id()).is_err() {
+        return;
+    }
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if UI_THREAD.get() == Some(&thread::current().id()) {
+            teardown();
+        }
+        prev(info);
+    }));
 }
 
 fn pop_terminal_modes() {
