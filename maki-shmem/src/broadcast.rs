@@ -348,12 +348,12 @@ fn publish_chat(producer: &mut ring::Producer, session_id: &str, speaker: Speake
         producer.publish(ChatLine::MSG_ID.get(), &line);
     } else {
         let key = stream_key(session_id);
-        let bytes = text.as_bytes();
-        let count = bytes
-            .len()
-            .div_ceil(CHUNK_PAYLOAD_BYTES)
-            .min(u16::MAX as usize) as u16;
-        let pieces: Vec<&[u8]> = chunk_pieces(text, count as usize).collect();
+        // The piece count must come from the split itself: backing pieces off
+        // to char boundaries shrinks them, and a count derived from the byte
+        // length would then leave the tail unpublished.
+        let mut pieces: Vec<&[u8]> = chunk_pieces(text).collect();
+        pieces.truncate(u16::MAX as usize);
+        let count = pieces.len() as u16;
         for (index, piece) in pieces.into_iter().enumerate() {
             let mut chunk = Chunk {
                 stream_key: key,
@@ -370,18 +370,22 @@ fn publish_chat(producer: &mut ring::Producer, session_id: &str, speaker: Speake
     producer.flush();
 }
 
-/// Splits `text` into `count` pieces of at most [`CHUNK_PAYLOAD_BYTES`],
-/// backing off to char boundaries so reassembly stays valid utf8.
-fn chunk_pieces(text: &str, count: usize) -> impl Iterator<Item = &[u8]> {
+/// Splits `text` into pieces of at most [`CHUNK_PAYLOAD_BYTES`], backing each
+/// off to a char boundary so reassembly stays valid utf8. Runs until every
+/// byte is covered, so the piece count is exact however the boundaries land.
+fn chunk_pieces(text: &str) -> impl Iterator<Item = &[u8]> {
     let mut start = 0;
-    (0..count).map(move |_| {
+    std::iter::from_fn(move || {
+        if start >= text.len() {
+            return None;
+        }
         let mut end = (start + CHUNK_PAYLOAD_BYTES).min(text.len());
         while end < text.len() && !text.is_char_boundary(end) {
             end -= 1;
         }
         let piece = &text.as_bytes()[start..end];
         start = end;
-        piece
+        Some(piece)
     })
 }
 
@@ -584,6 +588,33 @@ mod tests {
     }
 
     #[test]
+    fn chunked_chat_keeps_the_tail_when_boundaries_back_off() {
+        let path = unique_path("chat-chunk-tail");
+        let broadcaster = Broadcaster::start_at(&path, 7).expect("start broadcaster");
+        let ring = Ring::open(&path).expect("open");
+        let mut consumer = Consumer::new(&ring, StartAt::Head);
+
+        // Every 480-byte boundary lands inside a 3-byte char, so each piece
+        // backs off and a count derived from the byte length would leave the
+        // final bytes unpublished.
+        let text = format!("{}b", format!("a{}", "中".repeat(160)).repeat(2));
+        broadcaster.chat("session-x", Speaker::Assistant, &text);
+        let deadline = deadline();
+        let mut assembled = Vec::new();
+        while assembled.len() < text.len() && Instant::now() < deadline {
+            if let Some(body) = await_record(&ring, &mut consumer, Chunk::MSG_ID.get(), deadline) {
+                let chunk = Chunk::copy_from_bytes(&body).expect("chunk");
+                assembled.extend_from_slice(&chunk.payload[..chunk.payload_len as usize]);
+            }
+        }
+        assert_eq!(assembled, text.as_bytes());
+    }
+
+    /// Long enough for a mis-routed empty chat to have been published, short
+    /// enough that proving its absence stays cheap.
+    const ABSENCE_WINDOW: Duration = Duration::from_millis(150);
+
+    #[test]
     fn empty_chat_text_publishes_nothing() {
         let path = unique_path("chat-empty");
         let broadcaster = Broadcaster::start_at(&path, 7).expect("start broadcaster");
@@ -591,8 +622,10 @@ mod tests {
         let mut consumer = Consumer::new(&ring, StartAt::Head);
 
         broadcaster.chat("sess", Speaker::User, "");
-        thread::sleep(Duration::from_millis(50));
-        assert_eq!(consumer.poll(&ring), Poll::Waiting);
+        // The startup Hello races the ring open, so judge the chat by the
+        // records that would match it, not by an empty ring.
+        let deadline = Instant::now() + ABSENCE_WINDOW;
+        assert!(await_record(&ring, &mut consumer, ChatLine::MSG_ID.get(), deadline).is_none());
     }
 
     #[test]
