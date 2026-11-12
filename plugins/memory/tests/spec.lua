@@ -835,6 +835,145 @@ case_tmp("quarantine_never_overwrites_an_earlier_copy", function(dir)
   assert(maki.fs.read(maki.fs.joinpath(dir, second)):find("second", 1, true), "second copy intact")
 end)
 
+local hs = require("memory_harnesses")
+
+local CLAUDE_NOTE = [[---
+name: key-dates
+description: "Lease ends 1 Apr 2027"
+metadata:
+  type: project
+  modified: 2026-09-25T20:48:14.238Z
+---
+
+Notice must be received 60 days before the end.
+]]
+
+local CODEX_ROLLOUT = [[thread_id: 01a0
+updated_at: 2026-09-29T12:32:10+00:00
+cwd: %s
+git_branch: main
+
+# Optimized tool descriptions
+
+Rollout context: tool descriptions only.
+]]
+
+local function put(path, content)
+  maki.fs.mkdir(maki.fs.dirname(path), { parents = true })
+  maki.fs.write(path, content)
+end
+
+-- A Claude and a Codex store under {root}, scoped to project /work/app.
+local function seed_stores(root)
+  local claude = maki.fs.joinpath(root, "claude")
+  local codex = maki.fs.joinpath(root, "codex")
+  local mem = maki.fs.joinpath(claude, "projects", hs.claude_project_key("/work/my_app"), "memory")
+  put(maki.fs.joinpath(mem, "MEMORY.md"), "- [Key dates](key-dates.md)\n")
+  put(maki.fs.joinpath(mem, "key-dates.md"), CLAUDE_NOTE)
+  local other = maki.fs.joinpath(claude, "projects", hs.claude_project_key("/work/other"), "memory")
+  put(maki.fs.joinpath(other, "elsewhere.md"), CLAUDE_NOTE)
+  local rollouts = maki.fs.joinpath(codex, "memories", "rollout_summaries")
+  put(
+    maki.fs.joinpath(rollouts, "2026-09-29T12-10-47-FWSO-tool_descriptions.md"),
+    CODEX_ROLLOUT:format("/work/my_app/sub")
+  )
+  put(maki.fs.joinpath(rollouts, "2026-09-30T12-10-47-AbCd-unrelated.md"), CODEX_ROLLOUT:format("/work/my_appx"))
+  put(
+    maki.fs.joinpath(codex, "memories", "extensions", "ad_hoc", "notes", "2026-08-31T11-52-36-no-nextest.md"),
+    "Never run nextest.\n"
+  )
+  put(maki.fs.joinpath(codex, "memories", "MEMORY.md"), "consolidated\n")
+  return { claude = claude, codex = codex }
+end
+
+local function labels_of(notes)
+  local out = {}
+  for _, n in ipairs(notes) do
+    out[#out + 1] = n.label
+  end
+  table.sort(out)
+  return table.concat(out, " ")
+end
+
+case("claude_project_key_folds_separators", function()
+  eq(hs.claude_project_key("/Users/mcp/git/maki_working"), "-Users-mcp-git-maki-working")
+  eq(hs.claude_project_key("/a/b.c"), "-a-b-c")
+end)
+
+case("split_codex_header_stops_at_first_non_header_line", function()
+  local header, body = hs.split_codex_header(CODEX_ROLLOUT:format("/w"))
+  eq(header.cwd, "/w")
+  eq(header.updated_at, "2026-09-29T12:32:10+00:00")
+  assert(body:find("^# Optimized"), "body starts after the header: " .. body)
+  eq(header["Rollout context"], nil)
+end)
+
+case("claude_convert_keeps_description_and_date", function()
+  local c = hs.CONVERT.claude("key-dates.md", CLAUDE_NOTE)
+  eq(c.date, "2026-09-25")
+  assert(c.body:find("^Lease ends 1 Apr 2027\n\nNotice"), "description leads the body: " .. c.body)
+end)
+
+case("suggest_tags_prefers_name_then_text_matches_in_usage_order", function()
+  local project = { "async", "lease", "ui", "notice", "dates", "end" }
+  eq(table.concat(hs.suggest_tags("key-dates.md", "Lease ends; Notice", project), ","), "dates,lease,notice")
+  eq(table.concat(hs.suggest_tags("x.md", "the asynchronous lease", project), ","), "lease", "whole words only")
+  eq(table.concat(hs.suggest_tags("key-dates.md", "nothing here", {}), ","), "key_dates", "stem fallback")
+end)
+
+case_tmp("list_scopes_each_store_to_the_project", function(dir)
+  local roots = seed_stores(dir)
+  local notes = hs.list(roots, { paths = { "/work/my_app" }, global = false })
+  eq(labels_of(notes), "claude/key-dates.md codex/no-nextest.md codex/tool_descriptions.md")
+  for _, n in ipairs(notes) do
+    assert(n.tags and #n.tags > 0 and n.date, "every note is tagged and dated: " .. n.label)
+  end
+end)
+
+case_tmp("list_global_labels_projects_by_known_basename", function(dir)
+  local roots = seed_stores(dir)
+  local notes = hs.list(roots, { paths = { "/work/my_app" }, known = { "/work/my_app" }, global = true })
+  eq(
+    labels_of(notes),
+    "claude/my_app/key-dates.md claude/work-other/elsewhere.md codex/my_app/tool_descriptions.md "
+      .. "codex/my_appx/unrelated.md codex/no-nextest.md"
+  )
+end)
+
+case_tmp("import_writes_a_maki_note_once_and_flags_it", function(dir)
+  local roots = seed_stores(dir)
+  local target = maki.fs.joinpath(dir, "maki", "memories")
+  local function find(label)
+    for _, n in ipairs(hs.list(roots, { paths = { "/work/my_app" }, target = target })) do
+      if n.label == label then
+        return n
+      end
+    end
+  end
+  put(maki.fs.joinpath(target, "lease.md"), h.encode_frontmatter({ "lease" }, "2026-01-01", "2026-01-01") .. "x\n")
+  local note = find("claude/key-dates.md")
+  eq(note.imported, false)
+  eq(table.concat(note.tags, ","), "lease", "rows suggest the target's own tags")
+  local path, err = hs.import(note, target, { "Key Dates", "lease" })
+  eq(err, nil)
+  local content = maki.fs.read(path)
+  local tags, warn, mtime = tags_for_file(path, content)
+  eq(warn, nil)
+  eq(table.concat(tags, ","), "key_dates,lease", "given tags are normalized")
+  eq(mtime, "2026-09-25")
+  local source = maki.fs.read(note.path)
+  eq(source, CLAUDE_NOTE, "the source note is untouched")
+  eq(find("claude/key-dates.md").imported, true)
+  local _, again = hs.import(note, target)
+  assert(again and again:find("already has"), "a second import refuses: " .. tostring(again))
+
+  local rollout = find("codex/tool_descriptions.md")
+  local rpath = hs.import(rollout, target)
+  local fm, body = parse_frontmatter(maki.fs.read(rpath))
+  eq(table.concat(fm.tags, ","), "tool_descriptions", "no project tag matches: the stem")
+  assert(body:find("^# Optimized"), "the codex header is dropped: " .. body)
+end)
+
 if #failures > 0 then
   error(#failures .. " case(s) failed:\n\n" .. table.concat(failures, "\n\n"))
 end

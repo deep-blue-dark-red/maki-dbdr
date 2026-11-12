@@ -43,9 +43,10 @@ end
 local function epoch_date(epoch)
   return epoch and os.date(M.DATE_FMT, epoch) or nil
 end
+M.epoch_date = epoch_date
 
 -- Newest first, name breaks ties; notes without any date sink to the bottom.
-local function by_recency(a, b)
+function M.by_recency(a, b)
   if a.date ~= b.date then
     return (a.date or "") > (b.date or "")
   end
@@ -89,7 +90,8 @@ function M.safe_resolve(memories_dir, relative)
   return resolved
 end
 
-local function file_entries(dir)
+-- Regular files in {dir} as { name, size, mtime }, name-sorted.
+function M.file_entries(dir)
   local files = {}
   for _, entry in ipairs(maki.fs.dir(dir) or {}) do
     if entry[2] == "file" then
@@ -375,7 +377,7 @@ local function matching_entries(scope, want)
   local multi = #dirs > 1
   local matches, warnings = {}, {}
   for _, dir in ipairs(dirs) do
-    for _, f in ipairs(file_entries(dir)) do
+    for _, f in ipairs(M.file_entries(dir)) do
       local name, size, fs_mtime = f[1], f[2], f[3]
       local tags, warn, mtime = cached_meta(dir, name, size, fs_mtime)
       if warn then
@@ -396,7 +398,7 @@ local function matching_entries(scope, want)
       end
     end
   end
-  table.sort(matches, by_recency)
+  table.sort(matches, M.by_recency)
   return matches, warnings
 end
 
@@ -408,7 +410,7 @@ function M.files_with_tags(scope)
   local multi = #dirs > 1
   local files, warnings = {}, {}
   for _, dir in ipairs(dirs) do
-    for _, f in ipairs(file_entries(dir)) do
+    for _, f in ipairs(M.file_entries(dir)) do
       local name, size, fs_mtime = f[1], f[2], f[3]
       local tags, warn, mtime = cached_meta(dir, name, size, fs_mtime)
       if warn then
@@ -425,7 +427,7 @@ function M.files_with_tags(scope)
       end
     end
   end
-  table.sort(files, by_recency)
+  table.sort(files, M.by_recency)
   return files, warnings
 end
 
@@ -440,7 +442,7 @@ function M.group_by_tag(files)
         by_tag[t] = g
         groups[#groups + 1] = g
       end
-      g.files[#g.files + 1] = { name = f.name, label = f.label or f.name, dir = f.dir, size = f.size, date = f.date }
+      g.files[#g.files + 1] = f
     end
   end
   table.sort(groups, function(a, b)
@@ -545,6 +547,10 @@ function M.validate_write_size(content)
   return nil
 end
 
+function M.memories_dir_for(state_dir, project_root)
+  return maki.fs.joinpath(state_dir, "projects", M.project_id(project_root), "memories")
+end
+
 -- Moves the note {name} out of {dir} into the memories dir keyed on
 -- {target_root}, another project's folder path. Creates the target memories
 -- dir and never overwrites a note already there.
@@ -556,7 +562,7 @@ function M.move_to_project(dir, name, target_root, state_dir)
   if not from then
     return nil, err
   end
-  local target_mem = maki.fs.joinpath(state_dir, "projects", M.project_id(target_root), "memories")
+  local target_mem = M.memories_dir_for(state_dir, target_root)
   local to, err = M.safe_resolve(target_mem, name)
   if not to then
     return nil, err

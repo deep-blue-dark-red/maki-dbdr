@@ -1,13 +1,21 @@
 local ToolView = require("maki.tool_view")
 local helpers = require("memory_helpers")
+local harnesses = require("memory_harnesses")
 local DirPicker = require("maki.dir_picker")
 local ListPicker = require("maki.list_picker")
 local shorten_path = require("maki.shorten_path")
+local TextInput = require("maki.text_input")
 local Toast = require("maki.toast")
 
 local WRITE_TOOLS = { "write", "edit", "multiedit", "edit_lines", "insert_lines", "ast_grep_replace", "create_plugin" }
 local VIEW_PREF_FILE = "picker_view"
 local GLOBAL_PREF_FILE = "global"
+local IMPORTED_MARK = "imported · "
+local IMPORT_KEY = "<M-i>"
+local TAG_PROMPT = "tags: "
+local TAG_WORD = "[^,]+"
+local SHOWN_PROJECT_TAGS = 12
+local TAG_PROMPT_HEIGHT = 4
 
 local opts = maki.api.register_options({
   global = {
@@ -24,10 +32,13 @@ local function notify(msg)
   Toast.show(msg, { title = "memory" })
 end
 
-local function memories_path_suffix()
+local function project_root()
   local cwd = maki.uv.cwd()
-  local root = maki.fs.root(cwd, ".git") or cwd
-  return "projects/" .. helpers.project_id(root) .. "/memories"
+  return maki.fs.root(cwd, ".git") or cwd, cwd
+end
+
+local function memories_path_suffix()
+  return "projects/" .. helpers.project_id(project_root()) .. "/memories"
 end
 
 local function legacy_dir_if_exists(suffix)
@@ -333,16 +344,37 @@ maki.api.register_tool({
   end,
 })
 
+-- Foreign rows wear their harness color and say when this project already
+-- holds an import of them.
+local function foreign_style(f)
+  return f.harness and { fg = harnesses.HARNESSES[f.harness].color } or nil
+end
+
+local function with_mark(f, detail)
+  if f.imported then
+    table.insert(detail, 1, { IMPORTED_MARK, "dim" })
+  end
+  return detail
+end
+
+local function row(f, detail, section, section_detail)
+  return {
+    label = f.label or f.name,
+    detail = with_mark(f, detail),
+    style = foreign_style(f),
+    section = section,
+    section_detail = section_detail,
+    name = f.name,
+    dir = f.dir,
+    path = maki.fs.joinpath(f.dir, f.name),
+    foreign = f.harness and f or nil,
+  }
+end
+
 local function flat_rows(files)
   local items = {}
   for i, f in ipairs(files) do
-    items[i] = {
-      label = f.label,
-      detail = helpers.detail_parts(f.size, f.tags),
-      name = f.name,
-      dir = f.dir,
-      path = maki.fs.joinpath(f.dir, f.name),
-    }
+    items[i] = row(f, helpers.detail_parts(f.size, f.tags))
   end
   return items
 end
@@ -353,15 +385,7 @@ local function grouped_rows(files)
   local items = {}
   for _, g in ipairs(helpers.group_by_tag(files)) do
     for _, f in ipairs(g.files) do
-      items[#items + 1] = {
-        label = f.label or f.name,
-        detail = helpers.format_size(f.size),
-        section = g.tag,
-        section_detail = "(" .. #g.files .. ")",
-        name = f.name,
-        dir = f.dir,
-        path = maki.fs.joinpath(f.dir, f.name),
-      }
+      items[#items + 1] = row(f, { { helpers.format_size(f.size), "dim" } }, g.tag, "(" .. #g.files .. ")")
     end
   end
   return items
@@ -417,9 +441,85 @@ local function known_folders(origin_id)
   return folders
 end
 
+-- The other harnesses' notes for the picker, scoped like maki's own.
+local function foreign_files(global, target)
+  local root, cwd = project_root()
+  local state = maki.env.state_dir()
+  local known = { root }
+  for _, k in ipairs(state and helpers.known_projects(state) or {}) do
+    known[#known + 1] = k.path
+  end
+  return harnesses.list(harnesses.roots(), { paths = { root, cwd }, known = known, global = global, target = target })
+end
+
+-- The suggested tags, editable before the import, under the target project's
+-- own most-used tags, comma-separated. Nil when cancelled; an emptied line
+-- keeps the suggestion.
+local function prompt_tags(item, target_dir)
+  local project_tags = harnesses.project_tags(target_dir)
+  local input = TextInput.new()
+  input:insert_text(table.concat(harnesses.suggest_for(item.foreign, project_tags), ", "))
+  local hint = #project_tags == 0 and "the target project has no tags yet"
+    or "project tags: " .. table.concat(project_tags, ", ", 1, math.min(#project_tags, SHOWN_PROJECT_TAGS))
+  local buf = maki.ui.buf()
+  local win = maki.ui.open_win(buf, {
+    title = " Import " .. item.label .. " ",
+    footer = { { "Enter", "import" }, { "Esc", "cancel" } },
+    height = TAG_PROMPT_HEIGHT,
+  })
+  local width = win.width
+  local function draw()
+    local lines = input:render(TAG_PROMPT, #TAG_PROMPT, width).lines
+    lines[#lines + 1] = { { hint, "dim" } }
+    buf:set_lines(lines)
+  end
+  draw()
+  local ok, tags = pcall(function()
+    while true do
+      local ev = win:recv()
+      if ev == nil or ev.type == "close" then
+        return nil
+      elseif ev.type == "resize" then
+        width = ev.width
+        draw()
+      elseif ev.type == "key" then
+        if ev.key == "<Esc>" or ev.key == "<C-c>" then
+          return nil
+        elseif ev.key == "<CR>" then
+          local words = {}
+          for w in input:value():gmatch(TAG_WORD) do
+            words[#words + 1] = w
+          end
+          return words
+        elseif input:handle_key(ev.key) ~= TextInput.Result.IGNORED then
+          draw()
+        end
+      end
+    end
+  end)
+  win:close()
+  if not ok then
+    error(tags, 0)
+  end
+  return tags
+end
+
+local function import_note(item, target_dir, target_name)
+  local tags = prompt_tags(item, target_dir)
+  if not tags then
+    return
+  end
+  local _, err = harnesses.import(item.foreign, target_dir, tags)
+  if err then
+    notify("Import failed: " .. tostring(err))
+  else
+    notify("Imported " .. item.label .. " -> " .. target_name)
+  end
+end
+
 maki.api.register_command({
   name = "/memory",
-  description = "View, edit, move, and delete memory files (G toggles global memory)",
+  description = "View, edit, move, and delete memory files; import Claude Code and Codex memories (G toggles global memory)",
   handler = function()
     local dir = resolve_dir(true)
     if not dir then
@@ -440,6 +540,10 @@ maki.api.register_command({
       if #warnings > 0 then
         notify(#warnings .. " unreadable memory file(s)")
       end
+      for _, f in ipairs(foreign_files(global, dir)) do
+        files[#files + 1] = f
+      end
+      table.sort(files, helpers.by_recency)
       return VIEWS[view].rows(files)
     end
 
@@ -458,7 +562,7 @@ maki.api.register_command({
         end,
         submit_keys = { "<C-o>" },
         -- C-m is Enter on terminals without the kitty keyboard protocol; M-m works everywhere.
-        action_keys = { "<C-m>", "<M-m>" },
+        action_keys = { "<C-m>", "<M-m>", IMPORT_KEY },
         on_open = function(win)
           picker_win = win
         end,
@@ -482,6 +586,7 @@ maki.api.register_command({
           { "Enter", "open" },
           { "Ctrl+O", "edit" },
           { "Alt+M", "move" },
+          { "Alt+I", "import" },
           { "Ctrl+D", "delete" },
           { "Tab", "switch view" },
           { "G", "global memory" },
@@ -497,6 +602,8 @@ maki.api.register_command({
         if maki.ui.open_editor(event.item.path) == 0 then
           items = build()
         end
+      elseif event.type == "delete" and event.item.foreign then
+        notify(event.item.foreign.harness .. " owns " .. event.item.label .. "; delete it there")
       elseif event.type == "delete" then
         local ok, err = maki.fs.rm(event.item.path)
         if ok then
@@ -508,9 +615,26 @@ maki.api.register_command({
         else
           notify("Delete failed: " .. tostring(err))
         end
+      elseif event.type == "key" and event.key == IMPORT_KEY then
+        local item = event.item
+        if item and item.foreign then
+          import_note(item, resolve_dir(false), "this project")
+          items = build()
+        elseif item then
+          notify(item.label .. " is already a maki memory")
+        end
       elseif event.type == "key" and (event.key == "<C-m>" or event.key == "<M-m>") then
         local item = event.item
-        if item then
+        if item and item.foreign then
+          local target = DirPicker.open({
+            title = " Import " .. item.label .. " to project ",
+            folders = known_folders(nil),
+            folder_label = "maki projects",
+          })
+          if target then
+            import_note(item, helpers.memories_dir_for(maki.env.state_dir(), target), shorten_path(target))
+          end
+        elseif item then
           local origin_id = maki.fs.basename(maki.fs.dirname(item.dir))
           local target = DirPicker.open({
             title = " Move " .. item.label .. " to project ",
