@@ -542,7 +542,10 @@ pub struct CodeHighlighter {
     checkpoint_parse: ParseState,
     checkpoint_highlight: HighlightState,
     completed_lines: usize,
-    cached_segments: Vec<Vec<StyledSegment>>,
+    /// Shared so [`Self::update`] can hand the frame its segments without a
+    /// deep copy; [`Arc::make_mut`] keeps the buffer itself reused once the
+    /// previous frame's clone is dropped.
+    cached_segments: Arc<Vec<Vec<StyledSegment>>>,
 }
 
 impl CodeHighlighter {
@@ -556,25 +559,26 @@ impl CodeHighlighter {
             checkpoint_parse: parse,
             checkpoint_highlight: highlight,
             completed_lines: 0,
-            cached_segments: Vec::new(),
+            cached_segments: Arc::new(Vec::new()),
         }
     }
 
     fn set_or_push(&mut self, index: usize, segments: Vec<StyledSegment>) {
-        if index < self.cached_segments.len() {
-            self.cached_segments[index] = segments;
+        let cached = Arc::make_mut(&mut self.cached_segments);
+        if index < cached.len() {
+            cached[index] = segments;
         } else {
-            self.cached_segments.push(segments);
+            cached.push(segments);
         }
     }
 
-    pub fn update(&mut self, code: &str) -> &[Vec<StyledSegment>] {
+    pub fn update(&mut self, code: &str) -> BlockSegments {
         let raw_lines: Vec<&str> = LinesWithEndings::from(code).collect();
         let total = raw_lines.len();
         if total == 0 {
-            self.cached_segments.clear();
+            Arc::make_mut(&mut self.cached_segments).clear();
             self.completed_lines = 0;
-            return &[];
+            return Arc::clone(&self.cached_segments);
         }
 
         let new_completed = if code.ends_with('\n') {
@@ -612,7 +616,7 @@ impl CodeHighlighter {
         }
 
         let line_count = new_completed + usize::from(new_completed < total);
-        self.cached_segments.truncate(line_count);
+        Arc::make_mut(&mut self.cached_segments).truncate(line_count);
 
         if new_completed < total {
             let mut hl = Highlighter::from_state(
@@ -623,7 +627,7 @@ impl CodeHighlighter {
             self.set_or_push(new_completed, hl.highlight_line(raw_lines[new_completed]));
         }
 
-        &self.cached_segments
+        Arc::clone(&self.cached_segments)
     }
 }
 
@@ -737,8 +741,8 @@ mod tests {
                 .map(|s| (s.text.clone(), s.fg))
                 .collect::<Vec<_>>()
         };
-        let while_streaming = colors(ch.update(&format!("{OPENS_A_STRING}\n")));
-        assert_eq!(while_streaming, colors(ch.update(OPENS_A_STRING)));
+        let while_streaming = colors(&ch.update(&format!("{OPENS_A_STRING}\n")));
+        assert_eq!(while_streaming, colors(&ch.update(OPENS_A_STRING)));
     }
 
     #[test]
@@ -811,7 +815,7 @@ mod tests {
         ch.update("fn main() {\n    let x = 42;\n");
         let result = ch.update(full_code);
 
-        assert_eq!(lines_text(&full), lines_text(result));
+        assert_eq!(lines_text(&full), lines_text(&result));
     }
 
     #[test]
@@ -851,13 +855,13 @@ mod tests {
         let shrunk = ch.update(less);
         assert_eq!(
             lines_text(&highlight_code(RUST, less, "")),
-            lines_text(shrunk),
+            lines_text(&shrunk),
             "shrink replay must match a fresh render"
         );
         let regrown = ch.update(more);
         assert_eq!(
             lines_text(&highlight_code(RUST, more, "")),
-            lines_text(regrown),
+            lines_text(&regrown),
             "regrow after shrink must match a fresh render"
         );
     }

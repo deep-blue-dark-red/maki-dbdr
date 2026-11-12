@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use std::iter;
 use std::mem;
 
-use maki_highlight::{CodeHighlighter, SegmentColor, StyledSegment};
+use maki_highlight::{BlockSegments, CodeHighlighter, SegmentColor};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -205,16 +205,16 @@ struct RenderState<'a> {
 impl RenderState<'_> {
     /// A streaming block keeps growing, so it advances its own highlighter and
     /// pays only for the lines that just arrived. Everyone else renders text
-    /// that is already finished, where the shared content cache turns a
-    /// re-render at a new width into a lookup.
-    fn code_segments(&mut self, lang: &str, code: &str) -> Vec<Vec<StyledSegment>> {
+    /// that is already finished, where the block memo turns a re-render at a
+    /// new width into a lookup instead of a full syntect pass.
+    fn code_segments(&mut self, lang: &str, code: &str) -> BlockSegments {
         if !self.incremental {
-            return maki_highlight::highlight_code(lang, code, "");
+            return maki_highlight::highlight_block(lang, code);
         }
         if self.code_idx >= self.highlighters.len() {
             self.highlighters.push(CodeHighlighter::new(lang));
         }
-        self.highlighters[self.code_idx].update(code).to_vec()
+        self.highlighters[self.code_idx].update(code)
     }
 }
 
@@ -257,11 +257,11 @@ fn render_block(
             ensure_blank_line(lines);
             let segments = state.code_segments(lang, code);
             let start = lines.len();
-            for segs in segments {
+            for segs in segments.iter() {
                 let mut spans = vec![Span::new(CODE_BAR, StyleToken::CodeBar)];
                 for seg in segs {
                     spans.push(Span::new(
-                        seg.text,
+                        seg.text.as_str(),
                         StyleToken::Highlight {
                             fg: seg.fg,
                             bold: seg.bold,
