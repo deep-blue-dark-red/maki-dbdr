@@ -369,7 +369,7 @@ fn local_thinking_overlay(
     if !maki_config::providers::overlays_local_thinking(slug) {
         return (None, None);
     }
-    let config = maki_config::providers::ProvidersConfig::load();
+    let config = maki_config::providers::ProvidersConfig::load_or_default();
     let Some(declared) = config
         .get(slug)
         .and_then(|def| def.models.iter().find(|m| m.id == model_id))

@@ -62,12 +62,12 @@ fn is_builtin_slug(slug: &str) -> bool {
 }
 
 pub fn base_spec(slug: &str) -> Option<&'static ProviderSpec> {
-    let config = ProvidersConfig::load();
+    let config = ProvidersConfig::load_or_default();
     protocol_spec(config.get(slug)?.protocol?)
 }
 
 fn resolve_custom_auth(slug: &str) -> Result<ResolvedAuth, AgentError> {
-    let config = ProvidersConfig::load();
+    let config = ProvidersConfig::load_or_default();
     let def = config.get(slug).ok_or_else(|| AgentError::Config {
         message: format!("unknown custom provider '{slug}'"),
     })?;
@@ -83,7 +83,7 @@ fn resolve_custom_auth(slug: &str) -> Result<ResolvedAuth, AgentError> {
 }
 
 pub fn create(slug: &str, timeouts: Timeouts) -> Result<Box<dyn Provider>, AgentError> {
-    let config = ProvidersConfig::load();
+    let config = ProvidersConfig::load_or_default();
     let protocol = config
         .get(slug)
         .and_then(|def| def.protocol)
@@ -110,7 +110,7 @@ pub fn lookup_model(slug: &str, model_id: &str) -> Option<Model> {
     if is_builtin_slug(slug) {
         return None;
     }
-    let config = ProvidersConfig::load();
+    let config = ProvidersConfig::load_or_default();
     let def = config.get(slug)?;
     let base = protocol_spec(def.protocol?)?;
     Some(model_from_def(def, base, slug, model_id))
@@ -238,7 +238,7 @@ fn model_from_def(
 
 /// Specs declared statically in `providers.toml` (no HTTP).
 pub fn declared_model_specs() -> Vec<String> {
-    declared_specs_from(&ProvidersConfig::load())
+    declared_specs_from(&ProvidersConfig::load_or_default())
 }
 
 fn declared_specs_from(config: &ProvidersConfig) -> Vec<String> {
@@ -301,7 +301,7 @@ pub fn resolve_tier(slug: &str, tier: ModelTier) -> TierLookup {
     if is_builtin_slug(slug) {
         return TierLookup::Unknown;
     }
-    let config = ProvidersConfig::load();
+    let config = ProvidersConfig::load_or_default();
     let Some(def) = config.get(slug) else {
         return TierLookup::Unknown;
     };
@@ -321,7 +321,7 @@ pub fn resolve_tier(slug: &str, tier: ModelTier) -> TierLookup {
 /// goes through here, so an empty `discover_models = false` provider returns
 /// nothing and never hits the network.
 pub fn discover_models(timeouts: Timeouts) -> Vec<String> {
-    let config = ProvidersConfig::load();
+    let config = ProvidersConfig::load_or_default();
     let mut all_specs = Vec::new();
     for slug in config.providers.keys() {
         if is_builtin_slug(slug) {

@@ -178,7 +178,7 @@ impl LoginPicker {
 
     pub fn open(&mut self, storage: maki_storage::StateDir) {
         let builtins = providers::all_builtins();
-        let config = providers::ProvidersConfig::load();
+        let config = providers::ProvidersConfig::load_or_default();
         let mut items: Vec<ProviderItem> = builtins
             .iter()
             .map(|b| {
@@ -286,7 +286,7 @@ impl LoginPicker {
                         StepAction::GoCustomName
                     } else {
                         let slug = item.slug.clone();
-                        let config = providers::ProvidersConfig::load();
+                        let config = providers::ProvidersConfig::load_or_default();
                         let def = config.get(&slug);
                         let has_plans = providers::builtin_provider(&slug)
                             .and_then(|b| b.plans)
@@ -324,7 +324,7 @@ impl LoginPicker {
             },
             Step::PickPlan { picker, slug } => match picker.handle_key(key) {
                 PickerAction::Select(item) => {
-                    let config = providers::ProvidersConfig::load();
+                    let config = providers::ProvidersConfig::load_or_default();
                     StepAction::GoEnterKey {
                         slug: slug.clone(),
                         plan: Some(item.key.clone()),
@@ -580,7 +580,7 @@ impl LoginPicker {
                 LoginPickerAction::Consumed
             }
             StepAction::GoBuiltinUrl { slug, display_name } => {
-                let config = providers::ProvidersConfig::load();
+                let config = providers::ProvidersConfig::load_or_default();
                 let default =
                     providers::resolve_base_url(&slug, config.get(&slug)).unwrap_or_default();
                 self.step = Step::BuiltinUrl {

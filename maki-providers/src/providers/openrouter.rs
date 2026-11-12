@@ -120,7 +120,7 @@ pub struct OpenRouter {
 
 /// Read `[openrouter]` routing preferences from `providers.toml`.
 fn configured_routing() -> Option<Value> {
-    let providers = maki_config::providers::ProvidersConfig::load();
+    let providers = maki_config::providers::ProvidersConfig::load_or_default();
     maki_config::providers::configured_routing(providers.get(CONFIG.slug))
 }
 

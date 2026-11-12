@@ -211,7 +211,7 @@ impl Zai {
     pub fn new(timeouts: super::Timeouts) -> Result<Self, AgentError> {
         let pool = KeyPool::resolve("zai", CONFIG_STANDARD.api_key_env)?;
         let mut auth = ResolvedAuth::bearer("zai", pool.current())?;
-        let provider_config = maki_config::providers::ProvidersConfig::load();
+        let provider_config = maki_config::providers::ProvidersConfig::load_or_default();
         if let Some(url) =
             maki_config::providers::resolve_base_url("zai", provider_config.get("zai"))
         {

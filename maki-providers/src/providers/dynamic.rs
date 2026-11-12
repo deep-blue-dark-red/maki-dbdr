@@ -476,9 +476,9 @@ static DISCOVERED: OnceLock<Vec<DynamicProviderMeta>> = OnceLock::new();
 
 fn discover() -> &'static [DynamicProviderMeta] {
     DISCOVERED.get_or_init(|| {
-        // Load config first: it hard-exits on malformed providers.toml, so fail
-        // before spawning every provider script.
-        let custom = ProvidersConfig::load();
+        // Startup already hard-exited on a malformed providers.toml, so this
+        // read only falls back (to the last good parse) on a mid-session typo.
+        let custom = ProvidersConfig::load_or_default();
         let mut metas = providers_dir().map(|d| discover_in(&d)).unwrap_or_default();
         // A script and a providers.toml entry must not share a slug. The script
         // loses, the same way it already loses to a builtin, and we say so

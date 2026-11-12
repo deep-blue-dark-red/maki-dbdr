@@ -34,7 +34,7 @@ pub(crate) struct LocalEndpointConfig {
 fn resolve_protocol_for_local(slug: &str) -> Option<Protocol> {
     maki_config::providers::resolve_protocol(
         slug,
-        maki_config::providers::ProvidersConfig::load().get(slug),
+        maki_config::providers::ProvidersConfig::load_or_default().get(slug),
     )
 }
 
@@ -54,7 +54,7 @@ impl LocalEndpoint {
         timeouts: super::Timeouts,
     ) -> Result<Self, AgentError> {
         let key_pool = KeyPool::resolve(cfg.slug, cfg.api_key_env).ok();
-        let host = maki_config::providers::ProvidersConfig::load()
+        let host = maki_config::providers::ProvidersConfig::load_or_default()
             .get(cfg.slug)
             .and_then(|d| d.base_url.clone())
             .or_else(|| std::env::var(cfg.host_env).ok());

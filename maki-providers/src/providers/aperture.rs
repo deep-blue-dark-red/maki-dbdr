@@ -102,7 +102,7 @@ type Overrides = HashMap<String, ProviderOverride>;
 /// Load per-gateway-provider overrides from the `aperture` entry's `overrides`
 /// table in `providers.toml`.
 fn load_overrides() -> Overrides {
-    let overrides = maki_config::providers::ProvidersConfig::load()
+    let overrides = maki_config::providers::ProvidersConfig::load_or_default()
         .get("aperture")
         .map(|d| d.overrides.clone())
         .unwrap_or_default();
@@ -259,7 +259,7 @@ fn resolve_base_url() -> Result<String, AgentError> {
     {
         return Ok(trim_slash(url));
     }
-    if let Some(url) = maki_config::providers::ProvidersConfig::load()
+    if let Some(url) = maki_config::providers::ProvidersConfig::load_or_default()
         .get("aperture")
         .and_then(|d| d.base_url.clone())
         .filter(|u| !u.trim().is_empty())

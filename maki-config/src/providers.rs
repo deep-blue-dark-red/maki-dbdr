@@ -343,12 +343,19 @@ impl ProvidersConfig {
         })
     }
 
-    /// Same read, but a typo only costs the answer. For callers past startup,
-    /// where taking the process down mid-session is never the right trade.
+    /// Same read, but a typo falls back to the last good parse, so a
+    /// half-edited file cannot drop a configured base URL or key and send
+    /// requests to the default endpoint. For callers past startup, where
+    /// taking the process down mid-session is never the right trade.
     pub fn load_or_default() -> Self {
         Self::read().unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "ignoring providers.toml");
-            Self::default()
+            tracing::warn!(error = %e, "ignoring providers.toml edit, keeping the last good parse");
+            PARSED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|(_, config)| config.clone())
+                .unwrap_or_default()
         })
     }
 
@@ -390,7 +397,12 @@ impl ProvidersConfig {
         }
         let content = toml::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        fs::write(&path, content)?;
+        // A crash mid-write would truncate the file, and the next startup
+        // parse-exits on it; every other config-layer write is atomic too.
+        // The rename lands on the link target, so a symlinked providers.toml
+        // (a dotfiles repo) stays a symlink.
+        let target = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        maki_storage::atomic_write(&target, content.as_bytes()).map_err(std::io::Error::other)?;
         // A write the cache cannot distinguish from what it holds (same length
         // inside one mtime tick) would otherwise serve the old parse.
         *PARSED.lock().unwrap_or_else(|e| e.into_inner()) = None;

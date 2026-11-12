@@ -416,7 +416,7 @@ fn parse_model_entry(spec: &str, scores: &AaScores) -> Option<ModelEntry> {
         } else if let Some(builtin) = maki_config::providers::builtin_provider(provider_str) {
             builtin.display_name.to_string()
         } else {
-            let config = maki_config::providers::ProvidersConfig::load();
+            let config = maki_config::providers::ProvidersConfig::load_or_default();
             config.get(provider_str)?;
             maki_config::providers::resolve_display_name(provider_str, config.get(provider_str))
         };
