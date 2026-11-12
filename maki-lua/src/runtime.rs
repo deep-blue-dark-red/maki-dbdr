@@ -106,6 +106,12 @@ const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// take as long as it needs, while a loop that never yields dies within
 /// one grace.
 pub const KILL_GRACE: Duration = Duration::from_millis(500);
+/// One uninterrupted execution slice a detached scope (keybinds, autocmds,
+/// describe, system callbacks) may run before the watchdog interrupts it.
+/// Detached scopes carry no cancel token and no wall-clock deadline, because
+/// their work may legitimately await for minutes — but every await is a
+/// yield that resets the slice, so only a tight loop can ever cross this.
+const DETACHED_SLICE_BUDGET: Duration = Duration::from_secs(10);
 /// Wall clock a cancelled handler gets before the host stops waiting for
 /// it. The watchdog alone never ends a task that parks in an await: it
 /// runs no Lua to interrupt and renews its grace at every yield. Long
@@ -614,6 +620,12 @@ pub(crate) struct TaskCell {
     /// End of the current [`KILL_GRACE`], armed by the first watchdog poke
     /// that sees a doomed task and cleared at every yield.
     kill_at: Cell<Option<Instant>>,
+    /// Per-slice kill budget for detached scopes, see [`DETACHED_SLICE_BUDGET`].
+    slice_budget: Cell<Option<Duration>>,
+    /// Start of the current execution slice, armed by the first watchdog poke
+    /// and cleared at every yield, so only one uninterrupted slice can cross
+    /// [`DETACHED_SLICE_BUDGET`].
+    slice_started: Cell<Option<Instant>>,
     pub(crate) deadline: Cell<Option<Instant>>,
     pub(crate) deadline_secs: Cell<Option<u64>>,
     /// Notified by `ctx:set_deadline`, so [`until_abandoned`] re-arms on the
@@ -657,6 +669,8 @@ impl TaskCell {
             id: NEXT_TASK_ID.fetch_add(1, Ordering::Relaxed),
             cancel,
             kill_at: Cell::new(None),
+            slice_budget: Cell::new(None),
+            slice_started: Cell::new(None),
             deadline: Cell::new(deadline),
             deadline_secs: Cell::new(None),
             deadline_changed: Event::new(),
@@ -670,6 +684,16 @@ impl TaskCell {
             owns_jobs: true,
             command_depth: 0,
         }
+    }
+
+    /// A scope outside the cancel/deadline machinery: keybinds, autocmds,
+    /// describe, slash-command handlers, system callbacks. No token and no
+    /// wall-clock deadline, since that work may legitimately await for
+    /// minutes — the slice budget is what keeps a runaway loop killable.
+    pub(crate) fn detached() -> Self {
+        let cell = Self::new(CancelToken::none(), None, None);
+        cell.slice_budget.set(Some(DETACHED_SLICE_BUDGET));
+        cell
     }
 
     fn into_handle(self) -> TaskHandle {
@@ -691,7 +715,7 @@ impl TaskCell {
     /// [`Self::doomed`] gated by [`KILL_GRACE`]: the task is only shot
     /// once it has burned a whole grace inside one execution slice.
     fn kill_due(&self, now: Instant) -> Option<KillReason> {
-        let Some(reason) = self.doomed(now) else {
+        let Some(reason) = self.doomed(now).or_else(|| self.slice_exceeded(now)) else {
             self.renew_kill_grace();
             return None;
         };
@@ -708,10 +732,31 @@ impl TaskCell {
         }
     }
 
+    /// Detached scopes have neither cancel token nor deadline, so `doomed`
+    /// never fires for them. The slice stamp arms on the first poke and only
+    /// a yield clears it, so one uninterrupted execution slice crossing
+    /// [`DETACHED_SLICE_BUDGET`] reads as doomed; the [`KILL_GRACE`] gate
+    /// above still stands between the crossing and the raise.
+    fn slice_exceeded(&self, now: Instant) -> Option<KillReason> {
+        let budget = self.slice_budget.get()?;
+        let start = self.slice_started.get().unwrap_or(now);
+        self.slice_started.set(Some(start));
+        (now.duration_since(start) >= budget).then_some(KillReason::Deadline)
+    }
+
     /// The task yielded, so its grace starts over: a task parked in an await
     /// would otherwise burn the whole budget before it gets to clean up.
     fn renew_kill_grace(&self) {
         self.kill_at.set(None);
+    }
+
+    /// What a yield earns: a fresh grace and, for detached scopes, a fresh
+    /// slice. [`Self::kill_due`]'s healthy path deliberately does not clear
+    /// the slice stamp — consecutive watchdog pokes inside one slice must
+    /// accumulate against [`DETACHED_SLICE_BUDGET`].
+    fn renew_slice(&self) {
+        self.kill_at.set(None);
+        self.slice_started.set(None);
     }
 
     /// Hooks of a task that ended without a cancel never fire, so this is
@@ -1196,7 +1241,7 @@ impl TaskScope {
     /// (stale handle looks cancelled). Prefer [`run_detached`] over raw
     /// scopes.
     pub(crate) fn detached(lua: &Lua) -> Self {
-        Self::new(lua, TaskCell::new(CancelToken::none(), None, None))
+        Self::new(lua, TaskCell::detached())
     }
 
     /// [`Self::detached`] for event-delivery batches: the scope dies with the
@@ -1372,7 +1417,7 @@ impl<F: Future> Future for ScopedFuture<F> {
     ) -> std::task::Poll<Self::Output> {
         let this = self.project();
         // A poll means the task yielded, the cooperation the grace rewards.
-        lock_cell(this.handle).renew_kill_grace();
+        lock_cell(this.handle).renew_slice();
         let prev = this.lua.set_app_data::<TaskHandle>(Arc::clone(this.handle));
         if let Some(wait) = this.cancel_wait.as_mut()
             && wait.as_mut().poll(cx).is_ready()
@@ -2169,6 +2214,29 @@ impl LuaRuntime {
                     source: e,
                 })?;
         }
+        // Luau's print writes to process stdout, which the ACP ndjson server
+        // and the TUI own byte-for-byte; route it into tracing instead.
+        let print = lua
+            .create_function(|lua, args: MultiValue| {
+                let tostring: Function = lua.globals().get("tostring")?;
+                let mut line = String::new();
+                for (i, value) in args.into_iter().enumerate() {
+                    if i > 0 {
+                        line.push('\t');
+                    }
+                    line.push_str(&tostring.call::<String>(value)?);
+                }
+                tracing::info!(plugin = "<print>", "{line}");
+                Ok(())
+            })
+            .map_err(|e| PluginError::Lua {
+                plugin: "<init>".to_owned(),
+                source: e,
+            })?;
+        globals.set("print", print).map_err(|e| PluginError::Lua {
+            plugin: "<init>".to_owned(),
+            source: e,
+        })?;
         drop(globals);
         lua.sandbox(true).map_err(|e| PluginError::Lua {
             plugin: "<init>".to_owned(),
@@ -3857,7 +3925,7 @@ async fn run_tool_call(
             // A fresh cell, because the original's cancel token and
             // deadline are stale: the watchdog interrupt would use them to
             // kill warm clicks.
-            let mut cell = TaskCell::new(CancelToken::none(), None, None);
+            let mut cell = TaskCell::detached();
             cell.root_buf = Some(root);
             let mut warm = warm_tools.borrow_mut();
             warm.push_back(WarmTool {
@@ -5184,6 +5252,29 @@ mod tests {
             cell.kill_due(start + KILL_GRACE * 2),
             None,
             "yielding must hand the task a fresh budget"
+        );
+    }
+
+    #[test]
+    fn detached_slice_is_killed_past_its_budget_and_renewed_by_a_yield() {
+        let cell = TaskCell::detached();
+        let start = Instant::now();
+        assert_eq!(cell.kill_due(start), None, "first poke only stamps");
+        assert_eq!(
+            cell.kill_due(start + DETACHED_SLICE_BUDGET),
+            None,
+            "crossing the budget only arms the grace"
+        );
+        assert_eq!(
+            cell.kill_due(start + DETACHED_SLICE_BUDGET + KILL_GRACE * 2),
+            Some(KillReason::Deadline)
+        );
+
+        cell.renew_slice();
+        assert_eq!(
+            cell.kill_due(start + DETACHED_SLICE_BUDGET + KILL_GRACE * 3),
+            None,
+            "a yield must start a fresh slice"
         );
     }
 
