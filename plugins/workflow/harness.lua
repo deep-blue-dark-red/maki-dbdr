@@ -24,6 +24,7 @@ local NO_RETURN_ERR = "script returned no value"
 local NOT_JSON_ERR = "returned value is not JSON: "
 local INVALID_PREFIX = "output does not match output_schema:\n"
 local INPUT_PREAMBLE_FMT = "%s\nINPUT = json.loads(%s)\n"
+local MAX_SCHEMA_ERRORS = 3
 
 -- Lexical containment: normalize ../ and ./ segments, then insist the result
 -- stays under dir. An escape (.. past the root) collapses to "/" and fails.
@@ -190,12 +191,26 @@ function M.run(o)
     script_hash = lib.djb2(o.source),
   })
 
+  -- Cancel hooks accumulate for the whole tool task (handle_test runs several
+  -- cases in one), so a stale hook for an already-terminal record must do
+  -- nothing rather than rewrite its ok line into runs.ndjson.
   local cut_reply
+  local recorded = false
+  local function on_record(encoded, stdout)
+    if recorded then
+      return
+    end
+    recorded = true
+    o.on_record(record, encoded, stdout)
+  end
   maki.async.on_cancel(function(reason)
+    if recorded then
+      return
+    end
     cut_reply = cut_reply or partial.cut(view, view_text(), reason, o.timeout)
     record.duration_ms = now_ms() - started_ms
     record.status = lib.STATUS_CANCELLED
-    o.on_record(record, nil, stdout_text())
+    on_record(nil, stdout_text())
     ctx:finish(cut_reply)
   end)
 
@@ -223,7 +238,7 @@ function M.run(o)
   if err == CANCELLED_ERR then
     cut_reply = partial.cut(view, view_text(), "cancelled", o.timeout)
     record.status = lib.STATUS_CANCELLED
-    o.on_record(record, nil, stdout_text())
+    on_record(nil, stdout_text())
     return { record = record, stdout = stdout_text(), cut = cut_reply }
   end
 
@@ -233,7 +248,7 @@ function M.run(o)
     view:clear()
     view:append_text(err)
     view:finish()
-    o.on_record(record, nil, stdout_text())
+    on_record(nil, stdout_text())
     return { record = record, stdout = stdout_text(), is_error = true, llm_output = err, buf = buf }
   end
 
@@ -257,7 +272,7 @@ function M.run(o)
     view:clear()
     view:append_text(oerr)
     view:finish()
-    o.on_record(record, nil, stdout_text())
+    on_record(nil, stdout_text())
     return { record = record, stdout = stdout_text(), is_error = true, llm_output = oerr, buf = buf }
   end
 
@@ -268,10 +283,14 @@ function M.run(o)
   end
   local encoded = maki.json.encode(output)
   if result.stdout == nil or result.stdout == "" then
-    show({ { NO_OUTPUT, "dim" } })
+    if waiting then
+      waiting = false
+      view:clear()
+    end
+    view:append_text(NO_OUTPUT)
   end
   view:finish()
-  o.on_record(record, encoded, stdout_text())
+  on_record(encoded, stdout_text())
   return { record = record, stdout = stdout_text(), output = output, buf = buf }
 end
 

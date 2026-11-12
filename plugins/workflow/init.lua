@@ -358,7 +358,7 @@ local function handle_test(input, ctx)
   local results = {}
   local permit = semaphore:acquire()
   for _, case in ipairs(cases) do
-    local out = harness.run({
+    local ok, out = pcall(harness.run, {
       ctx = ctx,
       dir = dir,
       manifest = mf,
@@ -375,6 +375,10 @@ local function handle_test(input, ctx)
         end
       end,
     })
+    if not ok then
+      permit:release()
+      error(out, 0)
+    end
     if out.cut then
       permit:release()
       return out.cut
