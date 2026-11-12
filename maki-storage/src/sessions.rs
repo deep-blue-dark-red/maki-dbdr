@@ -1864,6 +1864,9 @@ struct ScannedHeader {
     id: MakiId,
     cwd: String,
     title: String,
+    /// Cached entries written before the field existed default to 0; the v7
+    /// id recovers the real time, and a rescan beats failing the whole cache.
+    #[serde(default)]
     created_at: u64,
     updated_at: u64,
     #[serde(default)]
