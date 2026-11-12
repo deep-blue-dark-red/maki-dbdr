@@ -90,6 +90,7 @@ pub fn grep_search(params: GrepParams) -> Result<(PathBuf, Vec<GrepFileEntry>), 
     };
     let has_context = params.context_before > 0 || params.context_after > 0;
     let max_line_bytes = params.max_line_bytes;
+    let limit = params.limit;
     let results: Arc<Mutex<Vec<GrepFileEntry>>> = Arc::new(Mutex::new(Vec::new()));
     let base: Arc<Path> = Arc::from(base);
 
@@ -117,6 +118,7 @@ pub fn grep_search(params: GrepParams) -> Result<(PathBuf, Vec<GrepFileEntry>), 
                     current_group: Vec::new(),
                     max_line_bytes,
                     has_context,
+                    limit,
                 };
                 let _ = searcher.search_path(&*matcher, &path, &mut sink);
 
@@ -163,6 +165,10 @@ struct GrepSink<'a> {
     current_group: Vec<GrepLine>,
     max_line_bytes: usize,
     has_context: bool,
+    /// No file can contribute more than the whole budget, so one pathological
+    /// file stops early. The walk itself must visit every file: the newest
+    /// files win the budget, and only the post-walk mtime sort knows which.
+    limit: usize,
 }
 
 impl GrepSink<'_> {
@@ -190,6 +196,9 @@ impl Sink for GrepSink<'_> {
     type Error = io::Error;
 
     fn matched(&mut self, _searcher: &Searcher, mat: &SinkMatch<'_>) -> Result<bool, io::Error> {
+        if self.groups.len() >= self.limit {
+            return Ok(false);
+        }
         if !self.has_context {
             self.flush();
         }
