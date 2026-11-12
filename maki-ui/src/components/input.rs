@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use unicode_width::UnicodeWidthChar;
@@ -93,6 +94,12 @@ pub struct InputBox {
     max_input_lines: u16,
     last_total_lines: u16,
     last_content_height: u16,
+    /// Memo for [`total_visual_lines`], keyed on everything the count reads:
+    /// buffer revision, effective width, and which line the cursor sits on
+    /// (the cursor line wraps with extra room). `height()` and `view()` both
+    /// ask per frame, so without this a large paste pays the full wrap twice
+    /// per frame while streaming.
+    height_cache: Cell<Option<(u64, usize, usize, usize)>>,
     render_cache: Option<(RenderKey, Vec<Line<'static>>, Option<Position>)>,
 }
 
@@ -200,6 +207,7 @@ impl InputBox {
             max_input_lines,
             last_total_lines: 1,
             last_content_height: 1,
+            height_cache: Cell::new(None),
             render_cache: None,
         }
     }
@@ -229,12 +237,28 @@ impl InputBox {
 
     pub fn height(&self, width: u16) -> u16 {
         let ew = effective_width(width as usize);
-        let mut visual_lines = total_visual_lines(&self.buffer, ew);
+        let mut visual_lines = self.cached_visual_lines(ew);
         if !self.pending_images.is_empty() {
             visual_lines += 1;
         }
         let capped = visual_lines.min(self.max_input_lines as usize);
         (capped as u16).saturating_add(BORDER_ROWS)
+    }
+
+    /// [`total_visual_lines`] behind the (revision, width, cursor line) memo.
+    fn cached_visual_lines(&self, ew: usize) -> usize {
+        let revision = self.buffer.revision();
+        let cursor_y = self.buffer.y();
+        if let Some((rev, cached_ew, cached_y, lines)) = self.height_cache.get()
+            && rev == revision
+            && cached_ew == ew
+            && cached_y == cursor_y
+        {
+            return lines;
+        }
+        let lines = total_visual_lines(&self.buffer, ew);
+        self.height_cache.set(Some((revision, ew, cursor_y, lines)));
+        lines
     }
 
     pub fn is_at_first_line(&self) -> bool {
@@ -389,9 +413,9 @@ impl InputBox {
             }
         }
 
-        let mut total_vl = total_visual_lines(&self.buffer, ew) as u16;
+        let mut total_vl = u16::try_from(self.cached_visual_lines(ew)).unwrap_or(u16::MAX);
         if !self.pending_images.is_empty() {
-            total_vl += 1;
+            total_vl = total_vl.saturating_add(1);
         }
         self.last_total_lines = total_vl;
         self.last_content_height = content_height.max(1);

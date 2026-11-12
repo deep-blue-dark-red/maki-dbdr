@@ -504,6 +504,9 @@ pub struct App {
     /// The value Lua was last told about. A fast typist would otherwise wake
     /// every handler once per keystroke.
     announced_input: String,
+    /// The buffer revision behind [`Self::announced_input`], so the per-frame
+    /// tick diff reads two fields instead of re-joining the whole prompt.
+    announced_input_version: u64,
     /// The caret Lua was last told about, diffed alongside the value so a
     /// caret that moved on its own is reported once and a frame that moved
     /// neither is silent.
@@ -660,6 +663,7 @@ impl App {
             lua_event_handle,
             announced_model_spec: model.spec(),
             announced_input: String::new(),
+            announced_input_version: 0,
             announced_cursor: 0,
             input_writer: InputWriter::Untouched,
             input_fired_this_frame: false,
@@ -871,10 +875,13 @@ impl App {
     /// to learn it left: a popup on an `@` mention would stay up holding
     /// `<CR>` for a mention the user has arrowed out of.
     fn tick_input_changed(&mut self) -> Dirty {
-        let value = self.input_box.buffer.value();
+        // Version and caret first: both are plain field reads, so a frame
+        // that moved nothing (the streaming-cadence common case) never pays
+        // the O(prompt) join that `value()` is.
+        let version = self.input_box.buffer.version();
         let cursor = self.input_box.buffer.cursor_byte();
-        self.input_fired_this_frame =
-            value != self.announced_input || cursor != self.announced_cursor;
+        let value_unchanged = version == self.announced_input_version;
+        self.input_fired_this_frame = !value_unchanged || cursor != self.announced_cursor;
         if !self.input_fired_this_frame {
             self.input_writer = InputWriter::Untouched;
             return Dirty::NO;
@@ -883,12 +890,10 @@ impl App {
         // discard, history recall, a draft restored on a session switch and
         // $EDITOR all change the value without passing a path that could set a
         // writer flag.
-        let source = self
-            .input_writer
-            .take()
-            .into_source(self.input_box.buffer.version());
-        let cursor_only = value == self.announced_input;
-        self.announced_input = value;
+        let source = self.input_writer.take().into_source(version);
+        let cursor_only = value_unchanged;
+        self.announced_input = self.input_box.buffer.value();
+        self.announced_input_version = version;
         self.announced_cursor = cursor;
         self.fire_input_changed(source, cursor_only);
         Dirty::NO
@@ -915,6 +920,7 @@ impl App {
             return;
         }
         self.announced_input = self.input_box.buffer.value();
+        self.announced_input_version = self.input_box.buffer.version();
         self.announced_cursor = self.input_box.buffer.cursor_byte();
         self.fire_input_changed(None, false);
     }
