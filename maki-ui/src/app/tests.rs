@@ -2217,6 +2217,27 @@ fn tasks_report_main_chat_then_subagent_outcomes() {
     );
 }
 
+/// The picker's detail block reads cost, model and the reasoning level off each
+/// chat, so `maki.task.list()` must hand them through. A chat that knows none
+/// of them omits every field.
+#[test]
+fn tasks_carry_cost_model_and_thinking_for_details() {
+    let mut app = app_with_subagent_id("task1");
+    app.chats[1].cost = Some(0.13);
+    app.chats[1].model_id = Some("z-ai/glm-5.3".into());
+    app.chats[1].opts = Some(RequestOptions {
+        thinking: ThinkingConfig::Effort(Effort::High),
+        fast: false,
+    });
+
+    let tasks = serde_json::to_value(app.tasks()).unwrap();
+
+    assert_eq!(tasks[0].get("cost"), None);
+    assert_eq!(tasks[1]["cost"], 0.13);
+    assert_eq!(tasks[1]["model"], "z-ai/glm-5.3");
+    assert_eq!(tasks[1]["thinking"], "high");
+}
+
 /// Escaping out of a subagent takes the single-chat cancel path instead of the
 /// sweep over the whole turn. The first Esc only interrupts and leaves the task
 /// usable; dismissing it is what has to land the task in `error`, or it spins

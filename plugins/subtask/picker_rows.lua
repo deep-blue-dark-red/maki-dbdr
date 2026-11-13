@@ -1,13 +1,14 @@
 -- Row building for the /subtasks picker in subtask_picker.lua: filtering,
 -- ordering and sections, plus the pure row formatting helpers, with no host
--- calls and no globals. Every refresh throws the old rows away and builds
--- them again, so nothing here can drift from the host list.
+-- calls and no globals. Every refresh throws the old rows away and builds them
+-- again, so nothing here can drift from the host list.
 
 local ListPicker = require("maki.list_picker")
 
 local RUNNING_SECTION = "Running"
 local FINISHED_SECTION = "Finished"
 local CLOCK_FORMAT = "%H:%M"
+local DETAIL_SEP = " · "
 
 local M = {}
 
@@ -45,16 +46,37 @@ function M.elapsed_of(task)
   return M.human_elapsed(now - task.started_at)
 end
 
--- The row's second line: context used and, when known, the start time.
-function M.meta_of(task)
+-- The model spec is "provider/name"; the picker only has room for the name.
+local function short_model(spec)
+  return spec:match("([^/]+)$") or spec
+end
+
+-- One right-aligned block per row: the priced cost, the model and its
+-- reasoning level, context used, start time and elapsed, each shown only when
+-- known and always in that order.
+function M.details_of(task)
   local parts = {}
+  if task.cost and task.cost > 0 then
+    parts[#parts + 1] = string.format("$%.2f", task.cost)
+  end
+  if task.model then
+    local label = short_model(task.model)
+    if task.thinking then
+      label = label .. " " .. task.thinking
+    end
+    parts[#parts + 1] = label
+  end
   if (task.context or 0) > 0 then
     parts[#parts + 1] = M.human_tokens(task.context)
   end
   if task.started_at then
     parts[#parts + 1] = os.date(CLOCK_FORMAT, task.started_at)
   end
-  return #parts > 0 and table.concat(parts, " · ") or nil
+  local elapsed = M.elapsed_of(task)
+  if elapsed then
+    parts[#parts + 1] = elapsed
+  end
+  return #parts > 0 and table.concat(parts, DETAIL_SEP) or nil
 end
 
 -- The main chat comes first and has no status. The subagents follow, running

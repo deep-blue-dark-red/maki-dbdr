@@ -120,14 +120,14 @@ local function render()
     for _, span in ipairs(ListPicker.highlight_spans(task.name, words, base, match_style)) do
       line[#line + 1] = span
     end
-    -- Elapsed time sits flush right; rows with nothing there still fill to the
-    -- border so they never read as padding on one side only.
+    -- Cost/model/context/start/elapsed form one right-aligned block on the
+    -- row's single line; rows with nothing there still fill to the border.
     local used = 2 + dispw(icon) + dispw(task.name)
-    local elapsed = Rows.elapsed_of(task)
-    local gap = elapsed and board.width - used - dispw(elapsed) or 0
-    if elapsed and gap > 1 then
+    local details = Rows.details_of(task)
+    local gap = details and board.width - used - dispw(details) or 0
+    if details and gap > 0 then
       line[#line + 1] = { string.rep(" ", gap), base }
-      line[#line + 1] = { elapsed, selected and "selected" or "dim" }
+      line[#line + 1] = { details, selected and "selected" or "dim" }
     else
       local trail = board.width - used
       if trail > 0 then
@@ -138,22 +138,13 @@ local function render()
     if selected then
       cursor_line = #lines
     end
-    local meta = Rows.meta_of(task)
-    if meta then
-      local meta_line = { { "    ", base }, { meta, "dim" } }
-      local trail = board.width - 4 - dispw(meta)
-      if trail > 0 then
-        meta_line[#meta_line + 1] = { string.rep(" ", trail), base }
-      end
-      lines[#lines + 1] = meta_line
-    end
   end
   if #board.rows == 0 then
     lines[#lines + 1] = { { NO_MATCHES_HINT, "dim" } }
   end
   board.buf:set_lines(lines)
   board.win:set_cursor(cursor_line)
-  -- Granularity of the live elapsed column, reread by the recv tick below.
+  -- Granularity of the live elapsed detail, reread by the recv tick below.
   board.rendered_at = os.time()
 end
 

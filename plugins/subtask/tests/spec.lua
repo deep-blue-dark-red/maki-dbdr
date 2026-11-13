@@ -154,12 +154,60 @@ case("elapsed_of_ages_working_tasks_and_freezes_finished_ones", function()
   assert(ok, err)
 end)
 
-case("meta_of_joins_context_and_start_time", function()
-  local stamp = os.time()
-  eq(Rows.meta_of({ context = 1234, started_at = stamp }), "1.2K · " .. os.date("%H:%M", stamp))
-  eq(Rows.meta_of({ context = 500 }), "500")
-  eq(Rows.meta_of({ started_at = stamp }), os.date("%H:%M", stamp))
-  eq(Rows.meta_of({}), nil, "nothing known means no meta line")
+local function with_now(t, fn)
+  local real = Rows.now
+  Rows.now = function()
+    return t
+  end
+  local ok, err = pcall(fn)
+  Rows.now = real
+  assert(ok, err)
+end
+
+local NOW = 1000000
+local START = NOW - 95
+local CLOCK = os.date("%H:%M", START)
+
+case("details_of_orders_every_known_field", function()
+  with_now(NOW, function()
+    eq(
+      Rows.details_of({
+        status = "working",
+        started_at = START,
+        context = 1234,
+        cost = 0.13,
+        model = "z-ai/glm-5.3",
+        thinking = "high",
+      }),
+      "$0.13 · glm-5.3 high · 1.2K · " .. CLOCK .. " · 1m 35s"
+    )
+  end)
+end)
+
+case("details_of_keeps_only_known_fields", function()
+  with_now(NOW, function()
+    eq(
+      Rows.details_of({ status = "working", started_at = START, context = 500 }),
+      "500 · " .. CLOCK .. " · 1m 35s",
+      "context, start and elapsed sit right adjacent with no cost/model"
+    )
+    eq(Rows.details_of({ context = 500 }), "500", "no start time means no clock or elapsed")
+    eq(Rows.details_of({ status = "working", started_at = START }), CLOCK .. " · 1m 35s")
+  end)
+end)
+
+case("details_of_guards_cost_and_shows_model_variants", function()
+  with_now(NOW, function()
+    eq(Rows.details_of({ cost = 0 }), nil, "a zero cost is not worth a $0.00")
+    eq(Rows.details_of({ cost = 0.5 }), "$0.50")
+    eq(Rows.details_of({ model = "z-ai/glm-5.3" }), "glm-5.3", "a bare model has no level")
+    eq(Rows.details_of({ model = "glm-5.3", thinking = "low" }), "glm-5.3 low")
+    eq(Rows.details_of({ thinking = "high" }), nil, "a level needs its model")
+  end)
+end)
+
+case("details_of_nil_when_nothing_is_known", function()
+  eq(Rows.details_of({}), nil)
 end)
 
 th.report()

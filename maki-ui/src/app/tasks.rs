@@ -69,7 +69,9 @@ pub(crate) struct TaskState<'a> {
 }
 
 /// The wire shape of `maki.task.list()`. The main chat leaves `status` unset;
-/// restored subagents leave `started_at`/`ended_at` unset.
+/// restored subagents leave `started_at`/`ended_at` unset. Cost, model and the
+/// thinking level feed the picker's right-aligned detail block and stay unset
+/// until a chat knows them.
 #[derive(Serialize)]
 pub(crate) struct TaskInfo {
     id: Arc<str>,
@@ -78,6 +80,12 @@ pub(crate) struct TaskInfo {
     status: Option<TaskStatus>,
     focused: bool,
     context: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cost: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     started_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -108,6 +116,12 @@ impl App {
                 status: chat.task_id().map(|_| chat.task_status()),
                 focused: idx == self.active_chat,
                 context: chat.context_size,
+                cost: chat.cost,
+                model: chat.model_id.clone(),
+                thinking: chat
+                    .opts
+                    .and_then(|opts| opts.thinking.status_label())
+                    .map(|label| label.into_owned()),
                 started_at: chat.started_at,
                 ended_at: chat.ended_at,
             })
