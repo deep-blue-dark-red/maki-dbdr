@@ -1583,6 +1583,21 @@ mod tests {
         assert_eq!(body, expected);
     }
 
+    /// hy4 (tencent-token-plan) reasons by default and only an explicit
+    /// `reasoning_effort: "off"` stops it; the dialect's `off` is `None`, so
+    /// the declared fragment is the only thing that can say it.
+    #[test]
+    fn declared_off_fragment_beats_a_dialect_without_off() {
+        let model = native_thinking_model("hy4", json!({"off": {"reasoning_effort": "off"}}));
+        let mut body = json!({});
+        ThinkingConfig::Off.apply_thinking(
+            &mut body,
+            &model,
+            ThinkingFallback::Dialect(&dialect::STANDARD),
+        );
+        assert_eq!(body, json!({"reasoning_effort": "off"}));
+    }
+
     /// Ollama turns thinking on by itself, so "off" has to be said out loud,
     /// but only to models that can think: the rest reject the field.
     #[test_case(Support::Yes, json!({"reasoning_effort": "none"}) ; "capable_model_is_told_to_stop")]

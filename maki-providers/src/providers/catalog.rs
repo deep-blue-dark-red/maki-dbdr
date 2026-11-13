@@ -30,6 +30,7 @@ use crate::provider::{BoxFuture, Provider};
 use crate::providers::anthropic::shared;
 use crate::providers::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
 use crate::providers::{ResolvedAuth, Timeouts, http_client, opencode, sort_models, user_agent};
+use crate::types::ThinkingFallback;
 use crate::{AgentError, Message, ProviderEvent, RequestOptions, StreamResponse, dialect};
 
 const MESSAGES_PATH: &str = "/messages";
@@ -762,8 +763,11 @@ impl CatalogTransport {
         match api_format {
             EndpointType::ChatCompletions => {
                 let mut body = self.chat_compat.build_body(model, messages, system, tools);
-                opts.thinking
-                    .apply_reasoning_effort(&mut body, &dialect::PREFER_HIGH, model);
+                opts.thinking.apply_thinking(
+                    &mut body,
+                    model,
+                    ThinkingFallback::Dialect(&dialect::STANDARD),
+                );
                 self.chat_compat
                     .do_stream(model, &[], &body, event_tx, auth)
                     .await

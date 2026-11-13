@@ -358,15 +358,15 @@ impl ModelFamily {
 
 const FAST_PROVIDER: &str = "anthropic";
 
-/// The thinking keys a `providers.toml` entry may lend a builtin local model
-/// (see [`maki_config::providers::overlays_local_thinking`]). Everything else
+/// The thinking keys a `providers.toml` entry may lend a builtin model
+/// (see [`maki_config::providers::overlays_thinking_fields`]). Everything else
 /// about those slugs stays compiled in, so this reads no base URLs and no
 /// keys, and leaves auth wiring alone.
 fn local_thinking_overlay(
     slug: &str,
     model_id: &str,
 ) -> (Option<ThinkingSupport>, Option<Box<ThinkingFields>>) {
-    if !maki_config::providers::overlays_local_thinking(slug) {
+    if !maki_config::providers::overlays_thinking_fields(slug) {
         return (None, None);
     }
     let config = maki_config::providers::ProvidersConfig::load_or_default();
@@ -525,16 +525,20 @@ impl Model {
     /// fireworks, groq, ...). The slug is the catalogue sub-provider key, not a
     /// builtin; metadata is read once from the models.dev catalog and cached on
     /// the `Model` so `supports_thinking`/`supports_vision` do not need a live
-    /// catalog lookup.
+    /// catalog lookup. A `providers.toml` thinking overlay for the slug wins
+    /// over the catalog metadata.
     fn from_catalog(slug: &str, model_id: &str, meta: CatalogMeta) -> Self {
         let (context_window, max_output_tokens) = (meta.context_window(), meta.max_output());
+        let (thinking_override, thinking_fields) = local_thinking_overlay(slug, model_id);
+        let thinking_override = thinking_override
+            .or_else(|| ThinkingSupport::from_flags(meta.supports_thinking, false));
         Self {
             id: model_id.to_string(),
             provider: Arc::from(slug),
             tier: ModelTier::Medium,
             family: ModelFamily::Generic,
             supports_tool_examples_override: None,
-            thinking_override: ThinkingSupport::from_flags(meta.supports_thinking, false),
+            thinking_override,
             supports_vision_override: meta.supports_vision,
             supports_fast_override: None,
             pricing: meta.pricing.unwrap_or_default(),
@@ -543,7 +547,7 @@ impl Model {
             max_output_tokens: Some(max_output_tokens),
             turn_output_tokens: None,
             context_window,
-            thinking_fields: None,
+            thinking_fields,
         }
     }
 

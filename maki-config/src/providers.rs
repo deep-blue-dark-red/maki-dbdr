@@ -17,7 +17,7 @@ const PROVIDERS_FILE: &str = "providers.toml";
 const BAD_CONFIG_EXIT_CODE: i32 = 2;
 /// The only built-in that reads `enable_free_models`.
 const OPENCODE_SLUG: &str = "opencode";
-const LOCAL_OVERLAY_SLUGS: [&str; 2] = ["ollama", "llama-cpp"];
+const THINKING_FIELD_SLUGS: [&str; 3] = ["ollama", "llama-cpp", "tencent-token-plan"];
 
 /// Where the last parse came from and what the file looked like then. The
 /// config path follows the project directory, so one process can read more
@@ -492,18 +492,16 @@ pub fn resolve_base_url(slug: &str, def: Option<&ProviderDef>) -> Option<String>
         .or_else(|| builtin_provider(slug).map(|b| b.default_base_url.to_string()))
 }
 
-/// Whether a built-in slug reads the thinking keys (`supports_thinking`,
-/// `requires_thinking`, `thinking_fields`) of its `providers.toml` models.
-/// Only the local endpoints do, and only those keys: everything else about
-/// them stays compiled in, so an `OLLAMA_HOST` setup can describe how its
-/// models think without a second slug and without touching auth wiring.
+/// Slugs whose request path merges the `providers.toml` thinking keys
+/// (`supports_thinking`, `requires_thinking`, `thinking_fields`) into the
+/// model. Local endpoints and the catalog chat-completions path.
 ///
 /// The list is the slugs whose request path merges those keys into the body,
 /// not every slug that serves models we cannot know (`google`, `copilot` and
 /// `mistral` also accept arbitrary models, but their paths would drop the
 /// keys on the floor). It grows when a path learns to read them.
-pub fn overlays_local_thinking(slug: &str) -> bool {
-    LOCAL_OVERLAY_SLUGS.contains(&slug)
+pub fn overlays_thinking_fields(slug: &str) -> bool {
+    THINKING_FIELD_SLUGS.contains(&slug)
 }
 
 /// The rest of a local `[[slug.models]]` entry, which still loses to the
@@ -540,7 +538,7 @@ fn ignored_local_model_fields(models: &[ModelDef]) -> Vec<&'static str> {
 /// Callers decide what counts as built-in (the inventory misses the `opencode`
 /// slugs) and when to report it.
 ///
-/// [`overlays_local_thinking`] slugs are the exception: their `models` table is
+/// [`overlays_thinking_fields`] slugs are the exception: their `models` table is
 /// half read, so only the keys nobody reads are named.
 pub fn ignored_builtin_fields(slug: &str, def: &ProviderDef) -> Vec<&'static str> {
     let mut ignored = Vec::new();
@@ -554,7 +552,7 @@ pub fn ignored_builtin_fields(slug: &str, def: &ProviderDef) -> Vec<&'static str
         ignored.push("discover_models");
     }
     if !def.models.is_empty() {
-        if overlays_local_thinking(slug) {
+        if overlays_thinking_fields(slug) {
             ignored.extend(ignored_local_model_fields(&def.models));
         } else {
             ignored.push("models");
@@ -873,6 +871,7 @@ tier = "{input}"
     /// drops still has to say so: exempting the whole table would leave a user
     /// wondering why their `tier` never took.
     #[test_case("ollama", THINKING_MODEL, Vec::new() ; "local_slug_reads_thinking_keys")]
+    #[test_case("tencent-token-plan", THINKING_MODEL, Vec::new() ; "catalog_slug_reads_thinking_keys")]
     #[test_case("anthropic", THINKING_MODEL, vec!["models"] ; "other_builtins_keep_their_catalog")]
     #[test_case("ollama", RICH_MODEL, vec!["models.tier", "models.context_window", "models.supports_vision", "models.pricing_*"] ; "local_slug_names_what_it_dropped")]
     fn ignored_builtin_fields_on_declared_models(slug: &str, entry: &str, expected: Vec<&str>) {

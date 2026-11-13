@@ -574,7 +574,7 @@ mod tests {
     #[test]
     fn local_slugs_read_their_declared_thinking_keys() {
         for cfg in [OLLAMA, LLAMACPP] {
-            assert!(maki_config::providers::overlays_local_thinking(cfg.slug));
+            assert!(maki_config::providers::overlays_thinking_fields(cfg.slug));
         }
     }
 
