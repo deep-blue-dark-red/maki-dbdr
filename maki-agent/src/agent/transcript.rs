@@ -12,7 +12,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::{Arc, RwLock};
 
+use crate::types::ReuseStats;
 use maki_providers::{ContentBlock, EMPTY_RESPONSE_MARKER, Message, Role};
+use maki_rstring::tokens;
 use regex::Regex;
 use serde_json::Value;
 use thiserror::Error;
@@ -148,6 +150,8 @@ pub struct Transcript {
     editing: BTreeSet<Box<str>>,
     /// Clip name to the segment `copy` saved under it; a later copy replaces.
     clips: BTreeMap<Box<str>, usize>,
+    /// Cumulative reuse over every appended message, restored runs included.
+    reuse: ReuseStats,
 }
 
 struct Segment {
@@ -255,6 +259,7 @@ impl Transcript {
         }
         let first = self.segments.len();
         let mut expansions = Vec::new();
+        let mut reuse = ReuseStats::default();
         for block in &msg.content {
             match block {
                 ContentBlock::Thinking { thinking, .. } => {
@@ -267,8 +272,13 @@ impl Transcript {
                     id, name, input, ..
                 } => {
                     let mut notes = Vec::new();
-                    let expanded =
-                        self.expand_input(name, input, first..self.segments.len(), &mut notes);
+                    let expanded = self.expand_input(
+                        name,
+                        input,
+                        first..self.segments.len(),
+                        &mut notes,
+                        &mut reuse,
+                    );
                     let indexed = match &expanded {
                         Ok(Some(value)) => value,
                         _ => input,
@@ -289,6 +299,7 @@ impl Transcript {
                 _ => {}
             }
         }
+        self.reuse.add(reuse);
         self.messages.push(first..self.segments.len());
         expansions
     }
@@ -384,6 +395,11 @@ impl Transcript {
                 lines: self.line_count(idx),
             })
             .collect()
+    }
+
+    /// Cumulative pastes and draft fills, with the tokens they saved.
+    pub fn reuse(&self) -> ReuseStats {
+        self.reuse
     }
 
     /// What a quote would paste, shown rather than used. With a name, the
@@ -556,12 +572,16 @@ impl Transcript {
         input: &Value,
         current: Range<usize>,
         notes: &mut Vec<String>,
+        reuse: &mut ReuseStats,
     ) -> Result<Option<Value>, PasteError> {
+        let notes_at_start = notes.len();
+        let mut call_reuse = ReuseStats::default();
         let mut out = None;
         if contains_marker(input) {
             let mut value = input.clone();
             map_strings(&mut value, &mut |s| {
                 if let Cow::Owned(expanded) = self.expand_in(s, current.clone(), notes)? {
+                    record_diff(&mut call_reuse, s, &expanded);
                     *s = expanded;
                 }
                 Ok(())
@@ -583,11 +603,14 @@ impl Transcript {
                     text.lines().count()
                 ));
                 let content = text.to_owned();
+                record_diff(&mut call_reuse, "", &content);
                 let mut value = out.take().unwrap_or_else(|| input.clone());
                 value[CONTENT_ARG] = Value::String(content);
                 out = Some(value);
             }
         }
+        call_reuse.instances += notes.len() - notes_at_start;
+        reuse.add(call_reuse);
         Ok(out)
     }
 
@@ -928,6 +951,14 @@ fn preview(s: &str) -> String {
     out
 }
 
+/// Net output tokens a filled argument saved over the short form the model
+/// emitted, estimated at ~4 characters per token.
+fn record_diff(reuse: &mut ReuseStats, short: &str, filled: &str) {
+    let before = tokens::approximate(short);
+    let after = tokens::approximate(filled);
+    reuse.tokens_saved += after.saturating_sub(before);
+}
+
 fn contains_marker(value: &Value) -> bool {
     let mut found = false;
     for_each_string(value, &mut |s| found |= s.contains(PASTE_OPEN));
@@ -1252,6 +1283,28 @@ mod tests {
         };
         assert!(t.append(&msg).is_empty());
         assert!(t.draft(DRAFT_PATH).is_err());
+    }
+
+    #[test]
+    fn reuse_counts_draft_fills_and_pastes() {
+        let mut t = with_draft();
+        assert_eq!(t.reuse().instances, 0);
+
+        t.append(&assistant(vec![call(
+            "w1",
+            WRITE_TOOL,
+            json!({ PATH_ARG: DRAFT_PATH }),
+        )]));
+        assert_eq!(t.reuse().instances, 1, "a write filled from the draft");
+        assert!(t.reuse().tokens_saved > 0, "a draft fill saves output tokens");
+
+        let quote = format!("{PASTE_OPEN}handle(req{ELLIPSIS}ok(){PASTE_CLOSE}");
+        t.append(&assistant(vec![call(
+            "e1",
+            "edit",
+            json!({ "new_string": quote }),
+        )]));
+        assert_eq!(t.reuse().instances, 2, "a quoted paste");
     }
 
     #[test]

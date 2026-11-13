@@ -353,6 +353,7 @@ impl App {
                 model: &self.state.model,
                 fast: self.state.fast,
                 clock_format: self.ui_config.clock_format,
+                reuse: self.total_reuse(),
             };
             let r = self.usage_modal.view(frame, full, &ctx);
             if r.width > 0 {

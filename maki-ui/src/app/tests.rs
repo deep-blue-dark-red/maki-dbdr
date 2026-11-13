@@ -8676,6 +8676,7 @@ fn stats_records_a_row_per_turn_and_patches_tool_stats() {
                 is_error: true,
             },
         ],
+        reuse: maki_agent::ReuseStats::default(),
     }));
 
     assert_eq!(app.turn_history.len(), 1, "must patch, not append");

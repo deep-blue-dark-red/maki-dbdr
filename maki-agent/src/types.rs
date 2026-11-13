@@ -794,11 +794,39 @@ pub enum AgentEvent {
         tool_error_count: usize,
         tool_duration_ms: u64,
         tool_calls: Vec<super::agent::turn_state::ToolCallRecord>,
+        /// Cumulative draft/paste reuse for this agent, read after dispatch.
+        reuse: ReuseStats,
     },
     /// End of a session's event stream. Emitted only by
     /// [`EventStreamGuard::drop`] and swallowed by [`SessionEvents::next`], so
     /// a consumer sees `None` and never this variant.
     StreamClosed,
+}
+
+/// How often the reuse mechanism (fenced drafts and quoted pastes) stood in
+/// for output tokens. Token counts are estimated at ~4 characters per token.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ReuseStats {
+    /// Resolved pastes and draft fills.
+    pub instances: usize,
+    /// Tokens the filled output cost beyond the short form the model emitted.
+    pub tokens_saved: u64,
+}
+
+impl ReuseStats {
+    pub fn add(&mut self, other: Self) {
+        self.instances += other.instances;
+        self.tokens_saved += other.tokens_saved;
+    }
+
+    /// Share of output tokens reuse avoided, in 0..=100.
+    pub fn avoided_pct(&self, output_tokens: u64) -> f64 {
+        let total = output_tokens + self.tokens_saved;
+        if total == 0 {
+            return 0.0;
+        }
+        100.0 * self.tokens_saved as f64 / total as f64
+    }
 }
 
 /// Wakes the UI loop so a change made on another thread is painted now, not on
@@ -1328,6 +1356,17 @@ mod tests {
     use futures_lite::future::poll_once;
     use std::pin::pin;
     use test_case::test_case;
+
+    #[test_case(0, 0, 0.0; "no_output_no_savings")]
+    #[test_case(1000, 9000, 90.0; "nine_tenths_avoided")]
+    #[test_case(100, 0, 0.0; "no_reuse")]
+    fn reuse_avoided_pct(output: u64, saved: u64, expected: f64) {
+        let stats = ReuseStats {
+            instances: 1,
+            tokens_saved: saved,
+        };
+        assert!((stats.avoided_pct(output) - expected).abs() < f64::EPSILON);
+    }
 
     #[test_case(ToolOutput::Plain("ok".into()),                      Some("1 lines")     ; "plain_short_annotates")]
     #[test_case(ToolOutput::Plain((0..20).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n").into()), Some("20 lines") ; "plain_long_annotates")]

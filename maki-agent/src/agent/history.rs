@@ -72,6 +72,14 @@ impl History {
         Arc::clone(&self.transcript)
     }
 
+    /// Cumulative draft/paste reuse for this run.
+    pub fn reuse(&self) -> crate::types::ReuseStats {
+        self.transcript
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reuse()
+    }
+
     pub fn restored(mut messages: Vec<Message>) -> Self {
         sanitize_restored(&mut messages);
         Self::new(messages)

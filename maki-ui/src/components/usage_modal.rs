@@ -6,6 +6,7 @@ use arc_swap::ArcSwapOption;
 use crossterm::event::{KeyCode, KeyEvent};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
+use maki_agent::ReuseStats;
 use maki_config::ClockFormat;
 use maki_providers::{Model, ModelUsageRow, ProviderUsage, TokenUsage, format_tokens, model_cost};
 use maki_storage::sessions::StoredTokenUsage;
@@ -52,6 +53,8 @@ pub struct UsageModalContext<'a> {
     pub model: &'a Model,
     pub fast: bool,
     pub clock_format: ClockFormat,
+    /// Cumulative draft/paste reuse for the session.
+    pub reuse: ReuseStats,
 }
 
 pub struct UsageModal {
@@ -160,6 +163,13 @@ fn build_lines(
         theme,
     )));
 
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(
+        format!("{PREFIX}Reuse"),
+        theme.keybind_section,
+    )));
+    lines.push(Line::from(reuse_row(ctx.reuse, ctx.total.output, theme)));
+
     if let Some(state) = quota {
         lines.push(Line::default());
         lines.push(Line::from(Span::styled(
@@ -245,6 +255,24 @@ fn totals_row(
         (Some(c), _, _) => spans.push(Span::styled(format!("  ${c:.3}"), theme.accent)),
         (None, _, _) => {}
     }
+    spans
+}
+
+fn reuse_row(reuse: ReuseStats, output: u32, theme: &crate::theme::Theme) -> Vec<Span<'static>> {
+    let mut spans = vec![Span::raw(PREFIX)];
+    if reuse.instances == 0 {
+        spans.push(Span::styled("0 uses", theme.status_dim));
+        return spans;
+    }
+    spans.push(Span::styled(
+        format!(
+            "{} uses  {} tokens saved  P {:.1}%",
+            reuse.instances,
+            format_tokens(reuse.tokens_saved),
+            reuse.avoided_pct(u64::from(output)),
+        ),
+        Style::new().fg(theme.foreground),
+    ));
     spans
 }
 
@@ -607,8 +635,55 @@ mod tests {
             model,
             fast: false,
             clock_format: ClockFormat::Hour24,
+            reuse: ReuseStats::default(),
         };
         line_texts(&build_lines(&ctx, None, &crate::theme::current()))
+    }
+
+    #[test]
+    fn reuse_row_shows_instances_saved_and_pct() {
+        let model = test_model();
+        let total = TokenUsage {
+            output: 1000,
+            ..Default::default()
+        };
+        let ctx = UsageModalContext {
+            total: &total,
+            total_cost: None,
+            total_list_cost: None,
+            by_model: &HashMap::new(),
+            model: &model,
+            fast: false,
+            clock_format: ClockFormat::Hour24,
+            reuse: ReuseStats {
+                instances: 3,
+                tokens_saved: 9000,
+            },
+        };
+        let rows = line_texts(&build_lines(&ctx, None, &crate::theme::current()));
+        let row = rows
+            .iter()
+            .find(|r| r.contains("tokens saved"))
+            .unwrap_or_else(|| panic!("no reuse row: {rows:?}"));
+        assert!(row.contains("3 uses"), "{row:?}");
+        assert!(row.contains("P 90.0%"), "{row:?}");
+    }
+
+    #[test]
+    fn reuse_row_shows_zero_uses() {
+        let model = test_model();
+        let ctx = UsageModalContext {
+            total: &TokenUsage::default(),
+            total_cost: None,
+            total_list_cost: None,
+            by_model: &HashMap::new(),
+            model: &model,
+            fast: false,
+            clock_format: ClockFormat::Hour24,
+            reuse: ReuseStats::default(),
+        };
+        let rows = line_texts(&build_lines(&ctx, None, &crate::theme::current()));
+        assert!(rows.iter().any(|r| r.trim() == "0 uses"), "{rows:?}");
     }
 
     /// A recorded cost is what the turn was billed, and re-pricing its tokens
@@ -685,6 +760,7 @@ mod tests {
             model: &model,
             fast: false,
             clock_format: ClockFormat::Hour24,
+            reuse: ReuseStats::default(),
         };
         terminal
             .draw(|f| {

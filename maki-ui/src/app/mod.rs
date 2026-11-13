@@ -80,7 +80,7 @@ use maki_agent::permissions::{PermissionManager, TaggedAnswer};
 use maki_agent::tools::ToolRegistry;
 use maki_agent::{
     AgentEvent, Envelope, ImageSource, McpConfigErrors, McpPromptInfo, McpSnapshotReader,
-    RunInterrupt, SharedMessages, SubagentInfo,
+    ReuseStats, RunInterrupt, SharedMessages, SubagentInfo,
 };
 use maki_config::project::{self, GatedFile, TrustQuestion};
 use maki_config::{ModelPolicy, UiConfig};
@@ -1097,6 +1097,26 @@ impl App {
         {
             self.selection_state = None;
         }
+    }
+
+    /// Cumulative draft/paste reuse across every chat in this session.
+    pub(crate) fn total_reuse(&self) -> ReuseStats {
+        self.chats
+            .iter()
+            .fold(ReuseStats::default(), |mut acc, chat| {
+                acc.add(chat.reuse);
+                acc
+            })
+    }
+
+    /// `None` until there is reuse to report, so `P` stays hidden rather than
+    /// showing a misleading 0%.
+    fn reuse_pct(&self) -> Option<f64> {
+        let reuse = self.total_reuse();
+        if reuse.instances == 0 {
+            return None;
+        }
+        Some(reuse.avoided_pct(u64::from(self.state.token_usage.output)))
     }
 
     pub fn update(&mut self, msg: Msg) -> Vec<Action> {
@@ -2572,6 +2592,7 @@ impl App {
                         self.state.fast,
                     )
                     .unwrap_or(0.0);
+                let reuse_pct = self.reuse_pct();
                 self.last_turn_stats = Some(crate::components::status_bar::TurnStats {
                     pp_tps,
                     tg_tps,
@@ -2580,6 +2601,7 @@ impl App {
                     last_turn_cache_miss: tc.cache_miss,
                     cache_hit_cost,
                     cache_miss_cost,
+                    reuse_pct,
                 });
                 if tc.usage.output > 0 {
                     self.last_seen_output_tokens = tc.usage.output;
@@ -2647,6 +2669,18 @@ impl App {
             }
         }
 
+        if let AgentEvent::TurnToolsDone { reuse, .. } = &envelope.event {
+            if let Some(chat) = self.chats.get_mut(chat_idx) {
+                chat.reuse = *reuse;
+            }
+            let pct = self.reuse_pct();
+            if chat_idx == 0
+                && let Some(stats) = &mut self.last_turn_stats
+            {
+                stats.reuse_pct = pct;
+            }
+        }
+
         if chat_idx == 0
             && let AgentEvent::TurnToolsDone {
                 turn_id,
@@ -2654,6 +2688,7 @@ impl App {
                 tool_error_count,
                 tool_duration_ms,
                 tool_calls,
+                ..
             } = &envelope.event
             && let Some(turn) = self
                 .turn_history

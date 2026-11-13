@@ -97,4 +97,8 @@ The history sent back to the model keeps the short form, so the prompt cache sta
 
 `/usage` shows the token breakdown of the current session, and `--output-format json` in [Headless Mode](/docs/headless/) reports `total_cost_usd` per run. Cheap is a feature you can measure.
 
+The modal also has a `Reuse` row: how many draft fills and pastes stood in for output, how many tokens they saved, and the share of output tokens they avoided. Turn on `show_token_stats` and the same share appears in the status bar as `P 90.0%`. A session with no reuse shows `0 uses`.
+
+Saved tokens are estimated at about four characters per token, the same rough measure Maki uses to size prompts. No tokenizer file is needed, so the figures are always present. Treat the share as a guide rather than a billed count.
+
 Each turn is priced when it happens and that number is stored with the session. Prices move (DeepSeek, for one, doubles every rate during peak UTC hours), so a total re-priced later would be a guess. What you see is what you were billed.

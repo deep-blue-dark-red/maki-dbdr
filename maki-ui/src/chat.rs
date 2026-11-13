@@ -16,7 +16,7 @@ use crate::markdown::truncate_output;
 use crate::selection::Selection;
 use maki_agent::tools::{MAIN_TASK_ID, ToolInvocation, ToolRegistry, WRITE_TOOL_NAME};
 use maki_agent::{
-    AgentEvent, BufferSnapshot, SteerKind, ToolDoneEvent, ToolOutput, ToolStartEvent,
+    AgentEvent, BufferSnapshot, ReuseStats, SteerKind, ToolDoneEvent, ToolOutput, ToolStartEvent,
 };
 use maki_config::{ToolKey, ToolOutputLines, UiConfig};
 use maki_lua::WinView;
@@ -85,6 +85,8 @@ pub struct Chat {
     pub started_at: Option<u64>,
     /// Unix seconds when `finish` was first set; pairs with `started_at`.
     pub ended_at: Option<u64>,
+    /// Cumulative draft/paste reuse for this chat's agent.
+    pub reuse: ReuseStats,
 }
 
 impl Chat {
@@ -112,6 +114,7 @@ impl Chat {
             finish: None,
             started_at: None,
             ended_at: None,
+            reuse: ReuseStats::default(),
         }
     }
 

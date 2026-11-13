@@ -640,6 +640,7 @@ impl<'h> Agent<'h> {
                 tool_error_count: 0,
                 tool_duration_ms: 0,
                 tool_calls: Vec::new(),
+                reuse: self.reuse(),
             });
 
             if stop_reason == Some(StopReason::MaxTokens)
@@ -1024,8 +1025,13 @@ impl<'h> Agent<'h> {
             tool_error_count: turn.tool_error_count(),
             tool_duration_ms: turn.tool_duration().as_millis() as u64,
             tool_calls: turn.tool_calls.clone(),
+            reuse: self.reuse(),
         });
         Ok(())
+    }
+
+    fn reuse(&self) -> crate::types::ReuseStats {
+        self.history.reuse()
     }
 
     fn tool_context(&self) -> ToolContext {

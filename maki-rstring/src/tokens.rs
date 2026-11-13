@@ -155,6 +155,12 @@ pub fn count(s: &str) -> usize {
     tok().count_tokens(s)
 }
 
+/// Rough token count at ~4 characters per token, for reporting only. Stands
+/// in for the real tokenizer when a cold init is not worth the ~410 ms.
+pub fn approximate(s: &str) -> u64 {
+    (s.chars().count() / 4) as u64
+}
+
 /// Whether the tokenizer has been constructed in this process. Constructing
 /// it costs ~410 ms cold (JSON parse + matcher build) or ~17 ms from a
 /// compiled `.tkz`, so callers that only *report* counts — the compress

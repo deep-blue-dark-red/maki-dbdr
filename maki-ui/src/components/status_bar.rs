@@ -67,6 +67,9 @@ pub struct TurnStats {
     pub cache_hit_cost: f64,
     /// Cost to re-send the current context uncached (full input at input rate).
     pub cache_miss_cost: f64,
+    /// Share of output tokens reuse avoided, `None` until there is reuse.
+    /// Appended as `P {:.1}%`.
+    pub reuse_pct: Option<f64>,
 }
 
 pub struct StatusBarContext<'a> {
@@ -519,9 +522,16 @@ fn format_token_stats(stats: &TurnStats) -> (String, String) {
     } else {
         String::new()
     };
-    let abbrev = format!("  CR {:.1}% {mark}{cost_suffix}", stats.cache_rate * 100.0);
+    let reuse_suffix = match stats.reuse_pct {
+        Some(pct) => format!(" | P {pct:.1}%"),
+        None => String::new(),
+    };
+    let abbrev = format!(
+        "  CR {:.1}% {mark}{cost_suffix}{reuse_suffix}",
+        stats.cache_rate * 100.0
+    );
     let full = format!(
-        "  PP {:.1} t/s | TG {:.1} t/s{thinking} | CR {:.1}% {mark}{cost_suffix}",
+        "  PP {:.1} t/s | TG {:.1} t/s{thinking} | CR {:.1}% {mark}{cost_suffix}{reuse_suffix}",
         stats.pp_tps,
         stats.tg_tps,
         stats.cache_rate * 100.0,
@@ -1004,6 +1014,7 @@ mod tests {
             last_turn_cache_miss: false,
             cache_hit_cost,
             cache_miss_cost,
+            reuse_pct: None,
         }
     }
 
@@ -1046,6 +1057,24 @@ mod tests {
 
         let (full, _) = format_token_stats(&turn_stats(0.02, 0.0));
         assert!(full.contains("CH $0.02 CM $0.00"), "full: {full:?}");
+    }
+
+    #[test]
+    fn format_token_stats_appends_reuse_pct() {
+        let stats = TurnStats {
+            reuse_pct: Some(87.3),
+            ..turn_stats(0.0, 0.0)
+        };
+        let (full, abbrev) = format_token_stats(&stats);
+        assert!(full.contains(" | P 87.3%"), "full: {full:?}");
+        assert!(abbrev.contains(" | P 87.3%"), "abbrev: {abbrev:?}");
+    }
+
+    #[test]
+    fn format_token_stats_hides_reuse_pct_when_none() {
+        let (full, abbrev) = format_token_stats(&turn_stats(0.0, 0.0));
+        assert!(!full.contains(" | P "), "full: {full:?}");
+        assert!(!abbrev.contains(" | P "), "abbrev: {abbrev:?}");
     }
 
     #[test]
