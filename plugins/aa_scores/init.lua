@@ -7,9 +7,10 @@
 --   {"scores":{"glm-5-3":44.8,...},"estimated":[]}
 --
 -- Keys are the leaderboard's own slugs, which are lowercase and dashed
--- already, so `zai/glm-5.3` finds `glm-5-3` and an id AA spells differently
--- (`gemini-3.8-flash-high`) still finds its base model. maki-storage reads the
--- file; maki-ui renders one score per row.
+-- already, so `zai/glm-5.3` finds `glm-5-3`. An id AA spells differently still
+-- matches at a dash boundary: `gemini-3.8-flash-high` finds `gemini-3-8-flash`,
+-- and a maker-prefixed slug `tencent-hy4` answers the bare `hy4`. maki-storage
+-- reads the file; maki-ui renders one score per row.
 
 local helpers = require("aa_scores_helpers")
 
