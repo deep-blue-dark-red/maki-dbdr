@@ -1,6 +1,6 @@
--- Row building for the /subtasks picker in picker.lua: filtering, ordering and
--- sections, plus the pure row formatting helpers, with no
--- host calls and no globals. Every refresh throws the old rows away and builds
+-- Row building for the /subtasks picker in subtask_picker.lua: filtering,
+-- ordering and sections, plus the pure row formatting helpers, with no host
+-- calls and no globals. Every refresh throws the old rows away and builds
 -- them again, so nothing here can drift from the host list.
 
 local ListPicker = require("maki.list_picker")

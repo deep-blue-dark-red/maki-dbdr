@@ -6,15 +6,15 @@
 -- main agent's job: scaffold lays out the folder, the agent writes the script
 -- and cases with its normal tools, and `test` grades it. A script that
 -- passes every case without calling subtask is promoted to agentless.
--- picker.lua registers the /workflows screen from here, so tool and screen
--- always load together.
+-- workflow_picker.lua registers the /workflows screen from here, so tool and
+-- screen always load together.
 
 local lib = require("workflow_lib")
 local harness = require("harness")
 local output_limits = require("maki.output_limits")
 local truncate = require("maki.truncate")
 local ToolView = require("maki.tool_view")
-require("picker")
+require("workflow_picker")
 
 local opts = maki.api.register_options(output_limits.extend({
   max_concurrent = {

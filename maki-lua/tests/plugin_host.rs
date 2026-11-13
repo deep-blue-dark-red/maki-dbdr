@@ -5071,6 +5071,35 @@ fn builtin_plugins_register_their_commands() {
     }
 }
 
+/// Two bundled plugins once both shipped a local `picker.lua`, so the flat
+/// `require("picker")` loaded the subtask picker into the workflow plugin too
+/// and `/subtasks` showed up twice in the palette. Every name must be unique.
+#[test]
+fn builtin_commands_have_no_duplicate_names() {
+    let (_reg, host) = builtins_host();
+    let snap = host.command_reader().load();
+    let mut seen = std::collections::HashSet::new();
+    for command in &snap.commands {
+        assert!(
+            seen.insert(command.name.as_ref()),
+            "duplicate command in the palette: {}",
+            command.name
+        );
+    }
+    assert_eq!(
+        snap.commands
+            .iter()
+            .filter(|c| c.name.as_ref() == "/subtasks")
+            .count(),
+        1,
+        "exactly one /subtasks must be registered"
+    );
+    assert!(
+        snap.commands.iter().any(|c| c.name.as_ref() == "/workflows"),
+        "the workflow plugin's own picker must load and register /workflows"
+    );
+}
+
 #[test]
 fn job_callback_finishes_after_handler_returns_nil() {
     let reg = fresh_registry();
