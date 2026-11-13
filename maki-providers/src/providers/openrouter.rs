@@ -301,15 +301,15 @@ impl OpenRouter {
 /// 3. default off - Off sends nothing; any effort string turns it on.
 fn effort_dialect(info: Option<&OpenRouterModelInfo>) -> EffortDialect<'_> {
     let Some(info) = info else {
-        return dialect::PREFER_HIGH;
+        return dialect::STANDARD;
     };
     EffortDialect {
         supported: match info.reasoning_efforts.as_slice() {
-            [] => dialect::PREFER_HIGH.supported,
+            [] => dialect::STANDARD.supported,
             declared => declared,
         },
         off: (info.reasoning_default_enabled && !info.reasoning_mandatory).then_some(dialect::OFF),
-        ..dialect::PREFER_HIGH
+        ..dialect::STANDARD
     }
 }
 
@@ -588,11 +588,11 @@ mod tests {
     }
 
     #[test]
-    fn no_reasoning_info_still_requests_high_effort() {
+    fn no_reasoning_info_falls_back_to_medium_effort() {
         let (dialect, model) = openrouter_model(None);
         assert_eq!(
             ThinkingConfig::Adaptive.effort_str(&dialect, &model),
-            Some("high")
+            Some("medium")
         );
     }
 

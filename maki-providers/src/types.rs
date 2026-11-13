@@ -658,12 +658,6 @@ pub mod dialect {
         adaptive: Some(Medium),
         off: None,
     };
-    /// opencode chat-completions, openrouter (static fallback).
-    pub const PREFER_HIGH: EffortDialect = EffortDialect {
-        supported: &[Low, Medium, High],
-        adaptive: Some(High),
-        off: None,
-    };
     /// Mistral.
     pub const HIGH_ONLY: EffortDialect = EffortDialect {
         supported: &[High],
@@ -1456,7 +1450,7 @@ mod tests {
             &dialect::CODEX_5_1,
             &dialect::CODING_PLAN,
             &dialect::GPT_5_6,
-            &dialect::PREFER_HIGH,
+            &dialect::STANDARD,
             &dialect::HIGH_ONLY,
             &dialect::GLM,
             &dialect::DEEPSEEK,
@@ -1536,7 +1530,7 @@ mod tests {
     #[test_case(&dialect::CODING_PLAN, ThinkingConfig::Effort(Max),     Some("xhigh")   ; "coding_plan_max_snaps_down")]
     #[test_case(&dialect::CODING_PLAN, ThinkingConfig::Off,             Some("none")    ; "coding_plan_off")]
     #[test_case(&dialect::GPT_5_6, ThinkingConfig::Off,                 Some("none")    ; "gpt_5_6_off")]
-    #[test_case(&dialect::PREFER_HIGH, ThinkingConfig::Adaptive,        Some("high") ; "prefer_high_adaptive")]
+    #[test_case(&dialect::STANDARD, ThinkingConfig::Adaptive,        Some("medium") ; "standard_adaptive_is_the_fallback_too")]
     #[test_case(&dialect::HIGH_ONLY, ThinkingConfig::Adaptive,        Some("high") ; "high_only_adaptive")]
     #[test_case(&dialect::HIGH_ONLY, ThinkingConfig::Effort(Minimal), Some("high") ; "high_only_minimal")]
     #[test_case(&dialect::GLM, ThinkingConfig::Off,          Some("none")  ; "glm_off_explicit_none")]

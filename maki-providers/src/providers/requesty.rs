@@ -251,7 +251,7 @@ impl Provider for Requesty {
 
             if model.supports_thinking() {
                 opts.thinking
-                    .apply_reasoning_effort(&mut body, &dialect::PREFER_HIGH, model);
+                    .apply_reasoning_effort(&mut body, &dialect::STANDARD, model);
             }
 
             let extra_headers = [("HTTP-Referer", REFERER), ("X-Title", APP_TITLE)];

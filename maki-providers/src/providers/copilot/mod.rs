@@ -735,7 +735,7 @@ fn messages_body(
 fn effort_dialect(info: &CopilotModelInfo) -> EffortDialect<'_> {
     EffortDialect {
         supported: if info.reasoning_efforts.is_empty() {
-            dialect::PREFER_HIGH.supported
+            dialect::STANDARD.supported
         } else {
             &info.reasoning_efforts
         },
