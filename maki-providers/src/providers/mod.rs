@@ -526,6 +526,9 @@ pub(crate) fn log_api_request(uri: &str, json_body: &[u8], body: &Value, array_k
 /// error body, or a non-streamed payload). `None` body (logging off) costs
 /// one relaxed load.
 pub(crate) fn log_api_response(status: u16, content_type: Option<&str>, body: Option<&[u8]>) {
+    if !wire_log_enabled() {
+        return;
+    }
     let Some(body) = body else {
         return;
     };

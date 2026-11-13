@@ -102,7 +102,22 @@ pub fn default_skills_dirs() -> Vec<String> {
     dirs
 }
 
+/// `user.config`'s `api_logging` must reach `maki_config::LOG_API`, which the
+/// provider layer reads per request. Only ever turned on here: `log_api =
+/// true` in the main config stays authoritative when this flag is false.
+pub fn sync_wire_logging(settings: &UserSettings) {
+    if settings.api_logging {
+        maki_config::LOG_API.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 pub fn load_config() -> UserSettings {
+    let settings = read_config();
+    sync_wire_logging(&settings);
+    settings
+}
+
+fn read_config() -> UserSettings {
     let path = match config_path() {
         Ok(p) => p,
         Err(_) => return UserSettings::default(),
@@ -111,7 +126,7 @@ pub fn load_config() -> UserSettings {
     if !path.exists() {
         let mut settings = UserSettings::default();
         if migrate_legacy_config(&path) {
-            return load_config();
+            return read_config();
         }
         // Migrate legacy settings.json
         if let Ok(config_dir) = maki_storage::paths::config_dir() {
@@ -231,6 +246,7 @@ fn migrate_legacy_config(path: &Path) -> bool {
 }
 
 pub fn save_config(settings: &UserSettings) {
+    sync_wire_logging(settings);
     let path = match config_path() {
         Ok(p) => p,
         Err(_) => return,
