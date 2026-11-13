@@ -1,11 +1,14 @@
+use std::collections::BTreeMap;
 use std::fs;
 
 use serde::{Deserialize, Serialize};
 
+use crate::sessions::StoredThinking;
 use crate::{StateDir, atomic_write};
 
 const MODEL_FILE: &str = "model";
 const RECENT_FILE: &str = "recent-models";
+const THINKING_DEFAULTS_FILE: &str = "model-thinking";
 const MAX_RECENTS: usize = 4;
 
 pub fn persist_model(dir: &StateDir, spec: &str) {
@@ -50,6 +53,28 @@ fn write_recents(dir: &StateDir, recents: &[String]) {
         Err(_) => return,
     };
     let _ = atomic_write(&dir.path().join(RECENT_FILE), &json);
+}
+
+/// Per-model default thinking level, the seed a fresh session on that model
+/// starts on when neither config nor the folder has set one.
+pub fn read_thinking_defaults(dir: &StateDir) -> BTreeMap<String, StoredThinking> {
+    let Ok(raw) = fs::read_to_string(dir.path().join(THINKING_DEFAULTS_FILE)) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+pub fn thinking_default(dir: &StateDir, spec: &str) -> Option<StoredThinking> {
+    read_thinking_defaults(dir).get(spec).copied()
+}
+
+pub fn set_thinking_default(dir: &StateDir, spec: &str, thinking: StoredThinking) {
+    let mut defaults = read_thinking_defaults(dir);
+    defaults.insert(spec.to_owned(), thinking);
+    let Ok(json) = serde_json::to_vec_pretty(&defaults) else {
+        return;
+    };
+    let _ = atomic_write(&dir.path().join(THINKING_DEFAULTS_FILE), &json);
 }
 
 #[cfg(test)]
@@ -140,5 +165,37 @@ mod tests {
 
         fs::write(dir.path().join(RECENT_FILE), "  \n").unwrap();
         assert!(read_recents(&dir).is_empty());
+    }
+
+    #[test]
+    fn thinking_defaults_round_trip_and_ignore_other_models() {
+        let tmp = TempDir::new().unwrap();
+        let dir = StateDir::from_path(tmp.path().to_path_buf());
+
+        assert!(read_thinking_defaults(&dir).is_empty());
+        assert_eq!(thinking_default(&dir, "a/x"), None);
+
+        let high = StoredThinking::Effort {
+            level: crate::sessions::Effort::High,
+        };
+        set_thinking_default(&dir, "a/x", high);
+        set_thinking_default(&dir, "b/y", StoredThinking::Adaptive);
+
+        assert_eq!(thinking_default(&dir, "a/x"), Some(high));
+        assert_eq!(
+            thinking_default(&dir, "b/y"),
+            Some(StoredThinking::Adaptive)
+        );
+        assert_eq!(thinking_default(&dir, "c/z"), None);
+        assert_eq!(read_thinking_defaults(&dir).len(), 2);
+    }
+
+    #[test]
+    fn thinking_defaults_ignore_invalid_file() {
+        let tmp = TempDir::new().unwrap();
+        let dir = StateDir::from_path(tmp.path().to_path_buf());
+        fs::write(dir.path().join(THINKING_DEFAULTS_FILE), "not json").unwrap();
+        assert!(read_thinking_defaults(&dir).is_empty());
+        assert_eq!(thinking_default(&dir, "a/x"), None);
     }
 }

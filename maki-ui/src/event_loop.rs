@@ -38,7 +38,7 @@ use maki_lua::{
 };
 use maki_providers::Timeouts;
 use maki_providers::provider::{Provider, fetch_all_models, from_model};
-use maki_providers::{EMPTY_RESPONSE_MARKER, Message, Model, ThinkingConfig};
+use maki_providers::{EMPTY_RESPONSE_MARKER, Message, Model};
 use maki_shmem::Speaker;
 use maki_shmem::broadcast::{Broadcaster, PendingCommand};
 use maki_shmem::control::{AckResult, Command};
@@ -1855,17 +1855,6 @@ impl<'t> EventLoop<'t> {
             }
             Action::UnassignTier(spec, tier) => {
                 maki_providers::model_registry::unset_and_persist(&spec, tier, &self.ctx.storage);
-            }
-            Action::CycleThinking => {
-                let app = self.focused_app();
-                let next = match app.state.thinking {
-                    ThinkingConfig::Off => "adaptive",
-                    ThinkingConfig::Adaptive => "high",
-                    _ => "off",
-                };
-                if let Err(e) = app.set_thinking(next) {
-                    app.flash(e);
-                }
             }
             Action::Compact(instructions) => {
                 let rt = &mut self.sessions[idx];

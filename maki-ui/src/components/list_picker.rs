@@ -84,23 +84,8 @@ pub struct ListPicker<T> {
     title: String,
     max_visible: Option<u16>,
     width_pct: Option<u16>,
-    footer: Option<FooterSpec>,
+    footer: Option<Line<'static>>,
     error_text: Option<String>,
-}
-
-#[derive(Clone)]
-enum FooterSpec {
-    Builder(fn() -> Line<'static>),
-    Static(Line<'static>),
-}
-
-impl FooterSpec {
-    fn build(&self) -> Line<'static> {
-        match self {
-            Self::Builder(b) => b(),
-            Self::Static(line) => line.clone(),
-        }
-    }
 }
 
 struct State<T> {
@@ -267,13 +252,8 @@ impl<T: PickerItem> ListPicker<T> {
         self
     }
 
-    pub fn with_footer_builder(mut self, builder: fn() -> Line<'static>) -> Self {
-        self.footer = Some(FooterSpec::Builder(builder));
-        self
-    }
-
     pub fn set_static_footer(&mut self, line: Line<'static>) {
-        self.footer = Some(FooterSpec::Static(line));
+        self.footer = Some(line);
     }
 
     pub fn open_toggleable(&mut self, items: Vec<T>, enabled: Vec<bool>, title: impl Into<String>) {
@@ -462,6 +442,12 @@ impl<T: PickerItem> ListPicker<T> {
         s.selected_item_index().map(|i| &s.items[i])
     }
 
+    pub fn selected_item_mut(&mut self) -> Option<&mut T> {
+        let s = self.state.as_mut()?;
+        let i = s.selected_item_index()?;
+        Some(&mut s.items[i])
+    }
+
     pub fn selected_index(&self) -> Option<usize> {
         self.state.as_ref().and_then(|s| s.selected_item_index())
     }
@@ -537,7 +523,7 @@ fn render_ready<T: PickerItem>(
     s: &mut State<T>,
     modal: Modal<'_>,
     max_visible: Option<u16>,
-    footer: Option<FooterSpec>,
+    footer: Option<Line<'static>>,
     error_text: Option<&str>,
 ) -> Rect {
     let footer_rows = if footer.is_some() { 1u16 } else { 0 };
@@ -603,8 +589,8 @@ fn render_ready<T: PickerItem>(
     );
     render_search(frame, search_area, &s.search);
 
-    if let Some(spec) = footer {
-        frame.render_widget(Paragraph::new(spec.build()), areas[area_idx]);
+    if let Some(footer) = footer {
+        frame.render_widget(Paragraph::new(footer), areas[area_idx]);
     }
 
     let total_visual = visual_rows_in_range(&s.filtered, &s.items, 0, s.filtered.len());

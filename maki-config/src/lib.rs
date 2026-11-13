@@ -480,6 +480,19 @@ impl SessionDefaults {
             meta.thinking = self.thinking;
         }
     }
+
+    /// Thinking a fresh session starts on. A per-model default set in the
+    /// picker is more specific than this config knob, and the folder's last-set
+    /// level is the user's most recent word of all. `None` means no source
+    /// named one. This recomputes what `seed` wrote for `meta.thinking`, so the
+    /// caller assigns the result rather than layering another conditional.
+    pub fn resolve_thinking(
+        self,
+        per_model: Option<StoredThinking>,
+        folder: Option<StoredThinking>,
+    ) -> Option<StoredThinking> {
+        folder.or(per_model).or(self.thinking)
+    }
 }
 
 #[derive(Deserialize, Default, Debug)]
@@ -3409,6 +3422,27 @@ mod tests {
         .seed(&mut meta);
 
         (meta.fast, meta.workflow, meta.thinking)
+    }
+
+    const LOW: Option<StoredThinking> = Some(StoredThinking::Effort { level: Effort::Low });
+
+    #[test_case(Some(StoredThinking::Adaptive), None, None, Some(StoredThinking::Adaptive) ; "config_only")]
+    #[test_case(Some(StoredThinking::Adaptive), LOW, None, LOW ; "per_model_outranks_config")]
+    #[test_case(Some(StoredThinking::Adaptive), LOW, HIGH, HIGH ; "folder_outranks_per_model_and_config")]
+    #[test_case(None, LOW, None, LOW ; "per_model_without_config")]
+    #[test_case(None, None, HIGH, HIGH ; "folder_without_others")]
+    #[test_case(None, None, None, None ; "nothing_named")]
+    fn resolve_thinking_applies_the_precedence(
+        config: Option<StoredThinking>,
+        per_model: Option<StoredThinking>,
+        folder: Option<StoredThinking>,
+        expected: Option<StoredThinking>,
+    ) {
+        let defaults = SessionDefaults {
+            thinking: config,
+            ..Default::default()
+        };
+        assert_eq!(defaults.resolve_thinking(per_model, folder), expected);
     }
 
     #[test_case(AlwaysThinking::Toggle(true), StoredThinking::Adaptive ; "toggle_true")]

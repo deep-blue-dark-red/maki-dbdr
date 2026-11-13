@@ -1065,6 +1065,12 @@ pub const KEYBINDS: &[Keybind] = &[
         context: KeybindContext::ModelPicker,
         platform: Platform::All,
     },
+    Keybind {
+        label: KeyLabel::Single("R/T"),
+        description: "Set default thinking level (R lower, T raise)",
+        context: KeybindContext::ModelPicker,
+        platform: Platform::All,
+    },
 ];
 
 pub fn all_contexts() -> impl Iterator<Item = KeybindContext> {

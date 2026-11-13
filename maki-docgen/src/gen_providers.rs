@@ -10,7 +10,9 @@ weight = 5
 group = "Reference"
 +++"#;
 
-const TIER_PICKER_NOTE: &str = r#"Open the model picker with `/model` and press `!`, `@`, `#`, or `$` on any row to assign it to strong, medium, weak, or compaction. Press the same key again to remove the assignment. Your overrides are saved to `~/.local/state/maki/model-tiers` and apply across sessions."#;
+const TIER_PICKER_NOTE: &str = r#"Open the model picker with `/model` and press `!`, `@`, `#`, or `$` on any row to assign it to strong, medium, weak, or compaction. Press the same key again to remove the assignment. Your overrides are saved to `~/.local/state/maki/model-tiers` and apply across sessions.
+
+Press `R` or `T` on a row to lower or raise its default thinking level. The ladder runs `off`, `adaptive`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. A fresh session starts on that level, which outranks `always_thinking` in your config. The folder's last-set level wins over both, and a session that picked its own level keeps it. Defaults are saved to `~/.local/state/maki/model-thinking`."#;
 
 const AUTH_RELOADING: &str = r#"## Auth Reloading
 

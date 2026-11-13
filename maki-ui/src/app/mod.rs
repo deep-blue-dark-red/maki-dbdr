@@ -1603,7 +1603,10 @@ impl App {
                 ModelPickerAction::UnassignTier(spec, tier) => {
                     vec![Action::UnassignTier(spec, tier)]
                 }
-                ModelPickerAction::CycleThinking => vec![Action::CycleThinking],
+                ModelPickerAction::SetThinkingDefault(spec, level) => {
+                    maki_storage::model::set_thinking_default(&self.storage, &spec, level);
+                    vec![]
+                }
                 ModelPickerAction::Close => vec![],
             });
         }
@@ -1809,6 +1812,9 @@ impl App {
                 self.active_chat = (self.active_chat + 1).min(self.chats.len() - 1);
             }
             BuiltinAction::ModelPicker => {
+                self.model_picker.set_thinking_defaults(
+                    maki_storage::model::read_thinking_defaults(&self.storage),
+                );
                 self.model_picker.open(&self.state.model.spec());
                 return vec![Action::RefreshModels];
             }

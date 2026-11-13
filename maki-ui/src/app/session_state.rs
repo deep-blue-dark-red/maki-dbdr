@@ -4,6 +4,7 @@ use std::sync::Arc;
 use maki_config::Effect;
 use maki_providers::{Model, RequestOptions, ThinkingConfig, TokenUsage, settle_session};
 use maki_storage::StateDir;
+use maki_storage::model::thinking_default;
 use maki_storage::sessions::{SessionClaim, StoredEffect, StoredMode, StoredRule};
 
 use crate::{AppSession, OpenSession};
@@ -90,8 +91,13 @@ impl SessionState {
 
         // Saved model may differ from the live one (updated, removed, etc), so
         // reconcile before anyone reads the toggles or prices history with them.
-        let (thinking, fast, pending_fast) =
-            clamp(session.meta.thinking.into(), session.meta.fast, &model);
+        // A session that never set a level inherits the model's default; a
+        // resumed one or a folder/config override already carries its own.
+        let stored = session
+            .meta
+            .thinking
+            .or_else(|| thinking_default(storage, &model.spec()));
+        let (thinking, fast, pending_fast) = clamp(stored.into(), session.meta.fast, &model);
         let token_usage = session.token_usage;
         let cost = settle_session(&token_usage, session.usage_by_model_mut(), &model, fast);
         // Unlike `cost` there is nothing to settle: the list price was
@@ -505,6 +511,36 @@ mod tests {
         };
 
         resumed(session, &model).thinking
+    }
+
+    #[test]
+    fn fresh_session_inherits_the_model_default_and_an_explicit_value_wins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let model = Model {
+            thinking_override: Some(ThinkingSupport::Yes),
+            ..test_model()
+        };
+        maki_storage::model::set_thinking_default(
+            &storage,
+            &model.spec(),
+            StoredThinking::Effort {
+                level: Effort::High,
+            },
+        );
+
+        let fresh = SessionState::from_session(
+            OpenSession::claimed(AppSession::new(&model.spec(), "/tmp"), &storage),
+            &model,
+            &storage,
+        );
+        assert_eq!(fresh.thinking, ThinkingConfig::Effort(Effort::High));
+
+        let mut explicit = AppSession::new(&model.spec(), "/tmp");
+        explicit.meta.thinking = Some(StoredThinking::Off);
+        let resumed =
+            SessionState::from_session(OpenSession::claimed(explicit, &storage), &model, &storage);
+        assert_eq!(resumed.thinking, ThinkingConfig::Off);
     }
 
     /// Adoption overwrites `session.model`, so the per-model breakdown is the

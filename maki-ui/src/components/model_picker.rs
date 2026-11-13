@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
@@ -10,10 +11,12 @@ use unicode_width::UnicodeWidthStr;
 
 use maki_providers::Model;
 use maki_providers::ModelTier;
+use maki_providers::ThinkingConfig;
 use maki_providers::dynamic;
 use maki_providers::model_registry;
 use maki_providers::spec::ProviderRegistry;
 use maki_storage::aa_scores::AaScores;
+use maki_storage::sessions::{Effort, StoredThinking};
 
 use crate::components::Overlay;
 use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
@@ -33,6 +36,26 @@ const SCORE_HIGH: Color = Color::Rgb(0x58, 0xa6, 0xff);
 const COST_HIGH: Color = Color::Rgb(0xff, 0x51, 0x51);
 /// Fade target when the theme's description colour is not an RGB blend.
 const RANK_GREY: Color = Color::Rgb(0x6e, 0x6e, 0x6e);
+/// R/T walk this ladder. A default is one of the named levels, never a token
+/// budget, so the picker and a fresh session always agree on the spelling.
+const THINKING_LADDER: [StoredThinking; 8] = [
+    StoredThinking::Off,
+    StoredThinking::Adaptive,
+    StoredThinking::Effort {
+        level: Effort::Minimal,
+    },
+    StoredThinking::Effort { level: Effort::Low },
+    StoredThinking::Effort {
+        level: Effort::Medium,
+    },
+    StoredThinking::Effort {
+        level: Effort::High,
+    },
+    StoredThinking::Effort {
+        level: Effort::XHigh,
+    },
+    StoredThinking::Effort { level: Effort::Max },
+];
 
 fn footer_line() -> Line<'static> {
     let t = theme::current();
@@ -43,9 +66,42 @@ fn footer_line() -> Line<'static> {
         Span::styled(" cheap default", t.tool_dim),
         Span::styled("  S", t.keybind_key),
         Span::styled(" strong default", t.tool_dim),
-        Span::styled("  T", t.keybind_key),
-        Span::styled(" thinking (cycle)", t.tool_dim),
+        Span::styled("  R/T", t.keybind_key),
+        Span::styled(
+            " set default thinking level, global default: [medium] if not shown.",
+            t.tool_dim,
+        ),
     ])
+}
+
+/// Rows without a stored default sit here; its `[medium]` tag is the global
+/// default, so the row omits it and the footer names it instead.
+const DEFAULT_THINKING: StoredThinking = StoredThinking::Effort {
+    level: Effort::Medium,
+};
+
+/// The status bar's `[level]` spelling; `off` names itself here so the picker
+/// can show a default that is still off.
+fn thinking_label(thinking: StoredThinking) -> String {
+    format!("[{}]", ThinkingConfig::from(thinking))
+}
+
+/// `T` walks the ladder up, `R` down. Anything else is left to the picker.
+fn thinking_delta(key: KeyEvent) -> Option<i8> {
+    match key.code {
+        KeyCode::Char('T') => Some(1),
+        KeyCode::Char('R') => Some(-1),
+        _ => None,
+    }
+}
+
+fn step_thinking(current: StoredThinking, delta: i8) -> StoredThinking {
+    let last = THINKING_LADDER.len() as isize - 1;
+    let at = THINKING_LADDER
+        .iter()
+        .position(|&x| x == current)
+        .unwrap_or(0) as isize;
+    THINKING_LADDER[(at + isize::from(delta)).clamp(0, last) as usize]
 }
 
 fn tier_for_shortcut(key: KeyEvent) -> Option<ModelTier> {
@@ -82,7 +138,7 @@ pub enum ModelPickerAction {
     Select(String),
     AssignTier(String, ModelTier),
     UnassignTier(String, ModelTier),
-    CycleThinking,
+    SetThinkingDefault(String, StoredThinking),
     Close,
 }
 
@@ -106,6 +162,8 @@ struct ModelEntry {
     price_col: usize,
     override_tiers: Vec<ModelTier>,
     free: bool,
+    /// Default thinking level shown on the row; R/T edit the selected entry.
+    thinking: StoredThinking,
 }
 
 impl PickerItem for ModelEntry {
@@ -118,11 +176,16 @@ impl PickerItem for ModelEntry {
     }
 
     fn detail_spans(&self) -> Option<Vec<Span<'_>>> {
-        if self.score.is_none() && self.price.is_none() {
-            return None;
-        }
         let t = theme::current();
-        let mut spans = Vec::with_capacity(3);
+        let mut spans = Vec::with_capacity(6);
+        // Same `[level]` style the status bar uses for the live thinking level;
+        // the global default stays implicit, so the row pads instead.
+        if self.thinking == DEFAULT_THINKING {
+            spans.push(Span::raw(" ".repeat(thinking_label(self.thinking).len() + 2)));
+        } else {
+            spans.push(Span::styled(thinking_label(self.thinking), t.status_dim));
+            spans.push(Span::raw("  "));
+        }
         match &self.score {
             // No price means the price column stays empty, so the score is
             // padded out to where the priced rows begin instead of sliding
@@ -162,21 +225,31 @@ pub struct ModelPicker {
     recents: Vec<String>,
     current_spec: String,
     needs_rebuild: bool,
+    /// Default thinking per model spec. Kept in memory so R/T update the
+    /// selected row immediately; the App persists each change.
+    thinking_defaults: BTreeMap<String, StoredThinking>,
     /// User-moved entry to restore on refresh: `(was_recent, spec)`.
     anchor: Option<(bool, String)>,
 }
 
 impl ModelPicker {
     pub fn new(models: Arc<ArcSwapOption<Vec<String>>>) -> Self {
+        let mut picker = ListPicker::new();
+        picker.set_static_footer(footer_line());
         Self {
-            picker: ListPicker::new().with_footer_builder(footer_line),
+            picker,
             models,
             available: Watch::default(),
             recents: Vec::new(),
             current_spec: String::new(),
             needs_rebuild: false,
+            thinking_defaults: BTreeMap::new(),
             anchor: None,
         }
+    }
+
+    pub fn set_thinking_defaults(&mut self, defaults: BTreeMap<String, StoredThinking>) {
+        self.thinking_defaults = defaults;
     }
 
     pub fn set_recents(&mut self, recents: Vec<String>) {
@@ -266,6 +339,11 @@ impl ModelPicker {
         Self::rank_cells(&mut priced);
         let price_col = priced.iter().map(|c| c.text.width()).max().unwrap_or(0);
         for e in &mut entries {
+            e.thinking = self
+                .thinking_defaults
+                .get(&e.spec)
+                .copied()
+                .unwrap_or(DEFAULT_THINKING);
             e.price_col = price_col;
             if let Some(score) = &mut e.score {
                 score.text = format!("{:<SCORE_COL_WIDTH$}", score.text);
@@ -335,8 +413,20 @@ impl ModelPicker {
             } else {
                 ModelPickerAction::AssignTier(spec, tier)
             }
-        } else if key.code == KeyCode::Char('T') {
-            ModelPickerAction::CycleThinking
+        } else if let Some(delta) = thinking_delta(key)
+            && let Some(spec) = self.picker.selected_item().map(|e| e.spec.clone())
+        {
+            let current = self
+                .thinking_defaults
+                .get(&spec)
+                .copied()
+                .unwrap_or(DEFAULT_THINKING);
+            let next = step_thinking(current, delta);
+            self.thinking_defaults.insert(spec.clone(), next);
+            if let Some(entry) = self.picker.selected_item_mut() {
+                entry.thinking = next;
+            }
+            ModelPickerAction::SetThinkingDefault(spec, next)
         } else {
             match self.picker.handle_key(key) {
                 PickerAction::Consumed => ModelPickerAction::Consumed,
@@ -464,6 +554,7 @@ fn parse_model_entry(spec: &str, scores: &AaScores) -> Option<ModelEntry> {
         price_col: 0,
         override_tiers,
         free,
+        thinking: DEFAULT_THINKING,
     })
 }
 
@@ -862,6 +953,7 @@ mod tests {
             price_col,
             override_tiers: Vec::new(),
             free: false,
+            thinking: StoredThinking::Off,
         }
     }
 
@@ -890,17 +982,19 @@ mod tests {
         assert_eq!(spans_width(&score_only), width);
         assert_eq!(spans_width(&price_only), width);
 
-        // A scoreless row leaves the price column blank instead of sliding
-        // its score into it.
+        // The score/price columns are the last spans, after the three badge
+        // spans. A scoreless row leaves the price column blank instead of
+        // sliding its score into it.
         let score_only_spans = score_only.detail_spans().unwrap();
         let tail: String = score_only_spans
             .iter()
-            .skip(1)
+            .skip(4)
             .map(|s| s.content.to_string())
             .collect();
         assert!(tail.chars().all(char::is_whitespace));
 
-        assert!(plain_entry(None, None, PRICE_COL).detail_spans().is_none());
+        // Every row carries the thinking badge even with no score or price.
+        assert!(plain_entry(None, None, PRICE_COL).detail_spans().is_some());
     }
 
     /// Rank 0 is the brightest end of a fade, the last rank lands on grey.
@@ -966,14 +1060,164 @@ mod tests {
     }
 
     #[test]
-    fn t_cycles_thinking_without_closing() {
+    fn t_raises_default_from_medium_and_names_the_selected_model() {
         let mut p = ModelPicker::new(test_models());
-        p.open("anthropic/claude-sonnet-4-20250514");
+        p.open("zai/glm-5");
+        let action = p.handle_key(key(KeyCode::Char('T')));
         assert!(matches!(
-            p.handle_key(key(KeyCode::Char('T'))),
-            ModelPickerAction::CycleThinking
+            &action,
+            ModelPickerAction::SetThinkingDefault(s, StoredThinking::Effort { level: Effort::High })
+                if s == "zai/glm-5"
         ));
         assert!(p.is_open());
+    }
+
+    #[test]
+    fn r_and_t_walk_the_ladder_and_clamp_at_the_ends() {
+        let mut p = ModelPicker::new(test_models());
+        p.open("zai/glm-5");
+        let up = [
+            StoredThinking::Effort {
+                level: Effort::High,
+            },
+            StoredThinking::Effort {
+                level: Effort::XHigh,
+            },
+            StoredThinking::Effort { level: Effort::Max },
+        ];
+        for want in up {
+            let action = p.handle_key(key(KeyCode::Char('T')));
+            assert!(
+                matches!(&action, ModelPickerAction::SetThinkingDefault(_, l) if *l == want),
+                "T should raise the default to {want:?}"
+            );
+        }
+        // Past max the increase holds at max; back down retraces the ladder.
+        assert!(matches!(
+            p.handle_key(key(KeyCode::Char('T'))),
+            ModelPickerAction::SetThinkingDefault(_, StoredThinking::Effort { level: Effort::Max })
+        ));
+        let down = [
+            StoredThinking::Effort {
+                level: Effort::XHigh,
+            },
+            StoredThinking::Effort {
+                level: Effort::High,
+            },
+            StoredThinking::Effort {
+                level: Effort::Medium,
+            },
+            StoredThinking::Effort { level: Effort::Low },
+        ];
+        for want in &down {
+            let action = p.handle_key(key(KeyCode::Char('R')));
+            assert!(
+                matches!(&action, ModelPickerAction::SetThinkingDefault(_, l) if l == want),
+                "R should lower the default to {want:?}"
+            );
+        }
+        assert!(matches!(
+            p.handle_key(key(KeyCode::Char('R'))),
+            ModelPickerAction::SetThinkingDefault(_, StoredThinking::Effort { level: Effort::Minimal })
+        ));
+    }
+
+    #[test]
+    fn set_thinking_defaults_seeds_the_reported_level() {
+        let mut p = ModelPicker::new(test_models());
+        let mut defaults = BTreeMap::new();
+        defaults.insert(
+            "zai/glm-5".to_string(),
+            StoredThinking::Effort {
+                level: Effort::High,
+            },
+        );
+        p.set_thinking_defaults(defaults);
+        p.open("zai/glm-5");
+        assert!(matches!(
+            p.handle_key(key(KeyCode::Char('T'))),
+            ModelPickerAction::SetThinkingDefault(
+                _,
+                StoredThinking::Effort {
+                    level: Effort::XHigh
+                }
+            )
+        ));
+    }
+
+    #[test]
+    fn every_row_shows_its_own_default_from_the_map() {
+        let mut p = ModelPicker::new(test_models());
+        let mut defaults = BTreeMap::new();
+        defaults.insert(
+            "zai/glm-5".to_string(),
+            StoredThinking::Effort {
+                level: Effort::High,
+            },
+        );
+        p.set_thinking_defaults(defaults);
+        p.open("zai/glm-5");
+        let entries = p.load_entries();
+        let level = |spec: &str| entries.iter().find(|e| e.spec == spec).map(|e| e.thinking);
+        assert_eq!(
+            level("zai/glm-5"),
+            Some(StoredThinking::Effort {
+                level: Effort::High
+            })
+        );
+        assert_eq!(
+            level("anthropic/claude-sonnet-4-20250514"),
+            Some(DEFAULT_THINKING)
+        );
+    }
+
+    #[test]
+    fn r_and_t_update_the_selected_row_badge_immediately() {
+        let mut p = ModelPicker::new(test_models());
+        p.open("zai/glm-5");
+        assert_eq!(
+            p.picker.selected_item().map(|e| e.thinking),
+            Some(DEFAULT_THINKING)
+        );
+        let _ = p.handle_key(key(KeyCode::Char('T')));
+        assert_eq!(
+            p.picker.selected_item().map(|e| e.thinking),
+            Some(StoredThinking::Effort { level: Effort::High })
+        );
+        let _ = p.handle_key(key(KeyCode::Char('R')));
+        assert_eq!(
+            p.picker.selected_item().map(|e| e.thinking),
+            Some(DEFAULT_THINKING)
+        );
+    }
+
+    #[test]
+    fn row_badge_leads_with_the_status_bar_thinking_style() {
+        let mut entry =
+            parse_model_entry("anthropic/claude-sonnet-4-20250514", &AaScores::default()).unwrap();
+        entry.thinking = StoredThinking::Effort { level: Effort::Low };
+        let spans = entry.detail_spans().unwrap();
+        let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(text.starts_with("[low]"), "{text}");
+        assert_eq!(spans[0].style, theme::current().status_dim);
+    }
+
+    #[test]
+    fn global_default_tag_is_hidden_but_keeps_the_column() {
+        let entry =
+            parse_model_entry("anthropic/claude-sonnet-4-20250514", &AaScores::default()).unwrap();
+        let spans = entry.detail_spans().unwrap();
+        let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(!text.contains("[medium]"), "{text}");
+        let pad: String = spans[0].content.as_ref().into();
+        assert_eq!(pad.len(), "[medium]".len() + 2);
+    }
+
+    #[test_case(StoredThinking::Off, "[off]" ; "off")]
+    #[test_case(StoredThinking::Adaptive, "[adaptive]" ; "adaptive")]
+    #[test_case(StoredThinking::Effort { level: Effort::XHigh }, "[xhigh]" ; "xhigh")]
+    fn thinking_label_matches_the_status_bar(level: StoredThinking, expected: &str) {
+        assert_eq!(thinking_label(level), expected);
     }
 
     #[test]
