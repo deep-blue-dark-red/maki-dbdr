@@ -477,17 +477,11 @@ impl<'h> Agent<'h> {
         }
         let system = request_system(&self.system, self.mcp.as_ref()).into_owned();
         let estimated_tokens = estimate_prompt_tokens(self.history.as_slice(), &system, &tools);
-        let turn_idx = (self.num_turns + 1) as usize;
-        if self.num_turns == 0 {
-            let turn_0_est = estimate_prompt_tokens(&[], &system, &tools);
-            let turn_1_est = estimated_tokens.saturating_sub(turn_0_est);
-            self.turn_state.record_estimate(0, turn_0_est);
-            self.turn_state.record_estimate(1, turn_1_est);
-        } else {
-            let prev_sum = self.turn_state.sum_estimate_before(turn_idx);
-            let turn_n_est = estimated_tokens.saturating_sub(prev_sum);
-            self.turn_state.record_estimate(turn_idx, turn_n_est);
-        }
+        self.turn_state.record_prompt_estimate(
+            (self.num_turns + 1) as usize,
+            estimated_tokens,
+            || estimate_prompt_tokens(&[], &system, &tools),
+        );
 
         let _ = self.event_tx.send(AgentEvent::PromptProgress {
             processed: 0,
@@ -553,40 +547,20 @@ impl<'h> Agent<'h> {
             self.turn_state.record_first_byte(turn_idx, at);
         }
         self.turn_state.record_api_errors(turn_idx, api_error_count);
-        let cumulative_exact = response.usage.total_input();
-        if turn_idx == 1 {
-            let turn_0_exact = if response.usage.cache_read + response.usage.cache_creation > 0 {
-                response.usage.cache_read + response.usage.cache_creation
-            } else {
-                self.turn_state.turns[0].input_estimate
-            };
-            let turn_1_exact = cumulative_exact.saturating_sub(turn_0_exact);
-            self.turn_state.record_exact(0, turn_0_exact);
-            self.turn_state.record_exact(1, turn_1_exact);
-        } else {
-            // Sum of all prior turns' exact (or estimated) input sizes: the
-            // prefix that should now be served from the provider's prompt
-            // cache. Reused below for the cache-miss check so it's only
-            // computed once per turn.
-            let expected = self.turn_state.sum_exact_before(turn_idx);
-            let turn_n_exact = cumulative_exact.saturating_sub(expected);
-            self.turn_state.record_exact(turn_idx, turn_n_exact);
-
+        if let Some(expected) = self
+            .turn_state
+            .record_prompt_usage(turn_idx, &response.usage)
+        {
             let actual = response.usage.cache_read;
-            if self
-                .turn_state
-                .record_cache_check(turn_idx, expected, actual)
-            {
-                warn!(
-                    self.num_turns,
-                    expected,
-                    actual,
-                    delta = expected.saturating_sub(actual),
-                    "cache miss detected (expected - actual >= {}); \
-                     history may have changed or the cache expired (>5 min)",
-                    super::turn_state::CACHE_MISS_DEVIANCE
-                );
-            }
+            warn!(
+                self.num_turns,
+                expected,
+                actual,
+                delta = expected.saturating_sub(actual),
+                "cache miss detected (expected - actual >= {}); \
+                 history may have changed or the cache expired (>5 min)",
+                super::turn_state::CACHE_MISS_DEVIANCE
+            );
         }
 
         let has_tools = response.message.has_tool_calls();

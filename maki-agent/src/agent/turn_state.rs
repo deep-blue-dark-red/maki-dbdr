@@ -1,10 +1,14 @@
 use std::time::{Duration, Instant};
 
+use maki_providers::TokenUsage;
 use serde::{Deserialize, Serialize};
 
 /// Tokens of expected-vs-actual `cache_read` deviation that flags a
 /// prompt-cache miss (see [`TurnState::record_cache_check`]).
 pub const CACHE_MISS_DEVIANCE: u32 = 10_000;
+/// The synthetic bucket holding the system prompt and tool definitions.
+const OVERHEAD_TURN: usize = 0;
+const FIRST_REQUEST: usize = 1;
 
 /// One tool call dispatched during a turn: the args it was invoked with, how
 /// long it ran, and whether it errored. Built by
@@ -132,6 +136,44 @@ impl TurnState {
         let info = self.ensure_turn(turn);
         info.input_exact = Some(exact);
         info.input_delta = Some(exact as i32 - info.input_estimate as i32);
+    }
+
+    /// Books this request's share of the prompt estimate. `total` covers the
+    /// whole prompt, so the share is what earlier turns did not already
+    /// account for. The first request also books `overhead` (system prompt
+    /// and tools) as turn 0.
+    pub fn record_prompt_estimate(
+        &mut self,
+        turn: usize,
+        total: u32,
+        overhead: impl FnOnce() -> u32,
+    ) {
+        if turn == FIRST_REQUEST {
+            self.record_estimate(OVERHEAD_TURN, overhead());
+        }
+        let earlier = self.sum_estimate_before(turn);
+        self.record_estimate(turn, total.saturating_sub(earlier));
+    }
+
+    /// Books what the API counted for this request, the same split as
+    /// [`Self::record_prompt_estimate`]. Returns the tokens the prompt cache
+    /// should have served when it served far fewer, which is a cache miss.
+    /// The first request has nothing cached to miss; what it reports as
+    /// cached is the overhead itself.
+    pub fn record_prompt_usage(&mut self, turn: usize, usage: &TokenUsage) -> Option<u32> {
+        if turn == FIRST_REQUEST {
+            let cached = usage.cache_read + usage.cache_creation;
+            let overhead = if cached > 0 {
+                cached
+            } else {
+                self.ensure_turn(OVERHEAD_TURN).input_estimate
+            };
+            self.record_exact(OVERHEAD_TURN, overhead);
+        }
+        let expected = self.sum_exact_before(turn);
+        self.record_exact(turn, usage.total_input().saturating_sub(expected));
+        (turn != FIRST_REQUEST && self.record_cache_check(turn, expected, usage.cache_read))
+            .then_some(expected)
     }
 
     /// Sum of recorded estimates for turns strictly before `turn`.
