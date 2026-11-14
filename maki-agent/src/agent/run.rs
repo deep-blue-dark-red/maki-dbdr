@@ -42,6 +42,10 @@ const NUDGE_PROMPT: &str = "You just executed tool calls but returned an empty r
 /// A model that stalls once often stalls again on the retry, so it gets
 /// plenty of chances before the turn ends empty handed.
 const MAX_NUDGES: u32 = 20;
+/// Sent after a reply the output limit cut off. A request may not end on the
+/// assistant's own turn: some providers refuse it and others answer it as a
+/// prefill, so the cut-off reply needs a user turn behind it.
+const TRUNCATED_PROMPT: &str = "Your response was cut off by the output limit. Continue exactly where it stopped, without repeating what you already wrote.";
 /// Counted over non-padding messages.
 const RECENT_TOOL_WINDOW: usize = 5;
 /// Without this note a cancelled reply replays in history as a finished
@@ -181,6 +185,9 @@ pub struct Agent<'h> {
     ledger: Arc<RunLedger>,
     model_sync: Option<(Arc<ArcSwap<ModelSlot>>, RunContextBuilder)>,
     stop_continuations: u32,
+    /// Replies in a row the output limit cut off. Its own count, because a
+    /// run's turn number says nothing about how often it was truncated.
+    truncated_in_a_row: u32,
     supervisor: Option<WorkerLink>,
 }
 
@@ -227,6 +234,7 @@ impl<'h> Agent<'h> {
             ledger: params.ledger,
             model_sync: None,
             stop_continuations: 0,
+            truncated_in_a_row: 0,
             supervisor: None,
         }
     }
@@ -598,7 +606,8 @@ impl<'h> Agent<'h> {
             self.gauge
                 .append(&self.history.as_slice()[history_len_before..]);
         } else {
-            if response.message.first_text_content().is_some() {
+            let has_text = response.message.first_text_content().is_some();
+            if has_text {
                 self.history.push(response.message);
             } else if self.recover_stalled_turn()? {
                 return Ok(TurnOutcome::Continue);
@@ -617,15 +626,12 @@ impl<'h> Agent<'h> {
                 reuse: self.reuse(),
             });
 
-            if stop_reason == Some(StopReason::MaxTokens)
-                && self.num_turns <= self.config.max_continuation_turns
-            {
-                warn!(
-                    self.num_turns,
-                    "response truncated (max_tokens), re-prompting"
-                );
+            if has_text && stop_reason == Some(StopReason::MaxTokens) && self.continue_truncated() {
                 return Ok(TurnOutcome::Continue);
             }
+        }
+        if stop_reason != Some(StopReason::MaxTokens) {
+            self.truncated_in_a_row = 0;
         }
 
         // Everything the turn appended is answered, so a compaction from here
@@ -647,6 +653,22 @@ impl<'h> Agent<'h> {
             return Ok(TurnOutcome::Continue);
         }
         Ok(TurnOutcome::Done(reason))
+    }
+
+    /// True when the model was asked to pick its cut-off reply back up.
+    fn continue_truncated(&mut self) -> bool {
+        if self.truncated_in_a_row >= self.config.max_continuation_turns {
+            return false;
+        }
+        self.truncated_in_a_row += 1;
+        warn!(
+            self.num_turns,
+            continuations = self.truncated_in_a_row,
+            "response truncated (max_tokens), re-prompting"
+        );
+        self.history
+            .push(Message::synthetic(TRUNCATED_PROMPT.into()));
+        true
     }
 
     /// The session's own model and gauge, even when a compaction summarizes
@@ -1625,6 +1647,33 @@ mod tests {
                 _ => None,
             })
             .expect("expected Done event")
+    }
+
+    /// The limit counts truncations, not turns: a reply cut off after more
+    /// tool turns than the limit still gets picked back up, behind a user
+    /// turn so no request ends on the assistant's own message.
+    #[test]
+    fn truncation_late_in_a_run_still_continues() {
+        smol::block_on(async {
+            let tool_turns = AgentConfig::default().max_continuation_turns + 1;
+            let mut responses: Vec<_> = (0..tool_turns)
+                .map(|n| tool_call_response("glob", &format!("t{n}")))
+                .collect();
+            responses.push(text_response(StopReason::MaxTokens));
+            responses.push(text_response(StopReason::EndTurn));
+            let mut history = History::new(Vec::new());
+            let (mut agent, _event_rx) = make_agent(MockProvider::new(responses), &mut history);
+            let reason = agent.run(default_input()).await.unwrap();
+            assert_eq!(reason, DoneReason::EndTurn);
+            assert_eq!(agent.num_turns, tool_turns + 2);
+
+            let messages = history.as_slice();
+            let resumed = &messages[messages.len() - 2];
+            assert!(matches!(resumed.role, Role::User));
+            assert!(
+                matches!(&resumed.content[..], [ContentBlock::Text { text }] if text == TRUNCATED_PROMPT)
+            );
+        });
     }
 
     fn has_event(events: &[Envelope], predicate: impl Fn(&AgentEvent) -> bool) -> bool {
