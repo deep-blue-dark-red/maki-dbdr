@@ -49,13 +49,12 @@ const ESCAPE_OPEN: &str = "⟦⟦";
 const ESCAPE_CLOSE: &str = "⟧⟧";
 const READ_TOOL: &str = "read";
 const NO_NAMES_HINT: &str = "save one with transcript copy, or fence a draft with its path";
+const KEPT_AS_TYPED: &str = "kept as typed, not a quote";
 
 pub type SharedTranscript = Arc<RwLock<Transcript>>;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PasteError {
-    #[error("paste: missing {PASTE_CLOSE} after {PASTE_OPEN}{0}")]
-    Unclosed(String),
     #[error("paste: both sides of {ELLIPSIS} need text in {PASTE_OPEN}{0}{PASTE_CLOSE}")]
     EmptyAnchor(String),
     #[error(
@@ -307,7 +306,7 @@ impl Transcript {
     /// Resolves ⟦…⟧ quotes in `s` against everything appended so far.
     pub fn expand<'a>(&self, s: &'a str) -> Result<Cow<'a, str>, PasteError> {
         let end = self.segments.len();
-        self.expand_in(s, end..end, &mut Vec::new())
+        self.expand_in(s, end..end, &mut Vec::new(), &mut 0)
     }
 
     /// The newest version of the draft fenced as `path`, with or without the
@@ -574,13 +573,14 @@ impl Transcript {
         notes: &mut Vec<String>,
         reuse: &mut ReuseStats,
     ) -> Result<Option<Value>, PasteError> {
-        let notes_at_start = notes.len();
         let mut call_reuse = ReuseStats::default();
         let mut out = None;
         if contains_marker(input) {
             let mut value = input.clone();
             map_strings(&mut value, &mut |s| {
-                if let Cow::Owned(expanded) = self.expand_in(s, current.clone(), notes)? {
+                let filled =
+                    self.expand_in(s, current.clone(), notes, &mut call_reuse.instances)?;
+                if let Cow::Owned(expanded) = filled {
                     record_diff(&mut call_reuse, s, &expanded);
                     *s = expanded;
                 }
@@ -604,21 +604,25 @@ impl Transcript {
                 ));
                 let content = text.to_owned();
                 record_diff(&mut call_reuse, "", &content);
+                call_reuse.instances += 1;
                 let mut value = out.take().unwrap_or_else(|| input.clone());
                 value[CONTENT_ARG] = Value::String(content);
                 out = Some(value);
             }
         }
-        call_reuse.instances += notes.len() - notes_at_start;
         reuse.add(call_reuse);
         Ok(out)
     }
 
+    /// Brackets that cannot be a quote stay as typed: the model searching
+    /// for ⟦, or writing it into a doc, is not asking for a paste. A note
+    /// says so, in case it was.
     fn expand_in<'a>(
         &self,
         s: &'a str,
         current: Range<usize>,
         notes: &mut Vec<String>,
+        pastes: &mut usize,
     ) -> Result<Cow<'a, str>, PasteError> {
         let Some(first) = s.find(PASTE_OPEN) else {
             return Ok(Cow::Borrowed(s));
@@ -626,6 +630,7 @@ impl Transcript {
         let mut out = String::with_capacity(s.len());
         out.push_str(&s[..first]);
         let mut rest = &s[first..];
+        let mut changed = false;
         loop {
             // `⟦⟦text⟧⟧` is the way to write `⟦text⟧` itself.
             if let Some(escaped) = rest.strip_prefix(ESCAPE_OPEN)
@@ -635,21 +640,38 @@ impl Transcript {
                 out.push_str(&escaped[..close]);
                 out.push(PASTE_CLOSE);
                 rest = &escaped[close + ESCAPE_CLOSE.len()..];
+                changed = true;
             } else {
                 let inner_start = PASTE_OPEN.len_utf8();
                 let Some(close) = rest[inner_start..].find(PASTE_CLOSE) else {
-                    return Err(PasteError::Unclosed(preview(&rest[inner_start..])));
+                    notes.push(format!(
+                        "{PASTE_OPEN}{} {KEPT_AS_TYPED}: no {PASTE_CLOSE} after it",
+                        preview(&rest[inner_start..])
+                    ));
+                    out.push_str(rest);
+                    break;
                 };
                 let inner = &rest[inner_start..inner_start + close];
-                let resolved = self.resolve(inner, current.clone())?;
-                notes.push(format!(
-                    "{PASTE_OPEN}{}{PASTE_CLOSE} pasted {} lines from {}",
-                    preview(inner),
-                    resolved.span.lines().count(),
-                    self.place_of(resolved.segment)
-                ));
-                out.push_str(resolved.span);
-                rest = &rest[inner_start + close + PASTE_CLOSE.len_utf8()..];
+                let after = inner_start + close + PASTE_CLOSE.len_utf8();
+                if inner.chars().any(char::is_alphanumeric) {
+                    let resolved = self.resolve(inner, current.clone())?;
+                    notes.push(format!(
+                        "{PASTE_OPEN}{}{PASTE_CLOSE} pasted {} lines from {}",
+                        preview(inner),
+                        resolved.span.lines().count(),
+                        self.place_of(resolved.segment)
+                    ));
+                    out.push_str(resolved.span);
+                    *pastes += 1;
+                    changed = true;
+                } else {
+                    notes.push(format!(
+                        "{PASTE_OPEN}{}{PASTE_CLOSE} {KEPT_AS_TYPED}: it has no letter or digit",
+                        preview(inner)
+                    ));
+                    out.push_str(&rest[..after]);
+                }
+                rest = &rest[after..];
             }
             match rest.find(PASTE_OPEN) {
                 Some(next) => {
@@ -658,10 +680,15 @@ impl Transcript {
                 }
                 None => {
                     out.push_str(rest);
-                    return Ok(Cow::Owned(out));
+                    break;
                 }
             }
         }
+        Ok(if changed {
+            Cow::Owned(out)
+        } else {
+            Cow::Borrowed(s)
+        })
     }
 
     /// The whole lines from the newest unique occurrence of the start quote
@@ -1296,7 +1323,10 @@ mod tests {
             json!({ PATH_ARG: DRAFT_PATH }),
         )]));
         assert_eq!(t.reuse().instances, 1, "a write filled from the draft");
-        assert!(t.reuse().tokens_saved > 0, "a draft fill saves output tokens");
+        assert!(
+            t.reuse().tokens_saved > 0,
+            "a draft fill saves output tokens"
+        );
 
         let quote = format!("{PASTE_OPEN}handle(req{ELLIPSIS}ok(){PASTE_CLOSE}");
         t.append(&assistant(vec![call(
@@ -1343,9 +1373,7 @@ mod tests {
         assert!(matches!(t.expand("plain").unwrap(), Cow::Borrowed(_)));
     }
 
-    #[test_case("⟦fn handle…}", PasteError::Unclosed("fn handle…}".into()); "unclosed")]
-    #[test_case("⟦…}⟧", PasteError::EmptyAnchor("…}".into()); "empty start")]
-    #[test_case("⟦\n\n⟧", PasteError::EmptyAnchor("…".into()); "blank quote")]
+    #[test_case("⟦fn handle…⟧", PasteError::EmptyAnchor("fn handle…".into()); "empty end")]
     #[test_case("⟦fn nope(…}⟧", PasteError::NotFound { within: "your earlier output".into(), start: "fn nope(".into() }; "start missing")]
     #[test_case("⟦fn handle(…zzz⟧", PasteError::EndNotFound { start: "fn handle(".into(), end: "zzz".into() }; "end missing")]
     #[test_case("⟦text|fn handle(…}⟧", PasteError::NotFound { within: "your reply text".into(), start: "fn handle(".into() }; "source excludes thinking")]
@@ -1407,12 +1435,55 @@ mod tests {
         assert_eq!(expanded(&t, quote), expected);
     }
 
-    #[test_case("⟦}⟧"; "lone brace")]
-    #[test_case("⟦};…fn greet⟧"; "punctuation start")]
-    #[test_case("⟦    }\n}⟧"; "indented brace pair")]
-    fn first_quote_needs_a_letter_or_digit(quote: &str) {
+    #[test]
+    fn first_quote_needs_a_letter_or_digit() {
         let t = with_draft();
-        assert!(matches!(t.expand(quote), Err(PasteError::BareAnchor(_))));
+        assert!(matches!(
+            t.expand("⟦};…fn greet⟧"),
+            Err(PasteError::BareAnchor(_))
+        ));
+    }
+
+    #[test_case("rg '⟦|PASTE_OPEN' src"; "unclosed in a search")]
+    #[test_case("render ⟦ ⟧ markers"; "blank")]
+    #[test_case("⟦|⟧"; "alternation")]
+    #[test_case("/// stands in for `⟦…⟧` pastes"; "ellipsis only")]
+    #[test_case("⟦}⟧"; "lone brace")]
+    fn brackets_that_cannot_be_a_quote_stay_as_typed(arg: &str) {
+        let mut t = with_draft();
+        let input = serde_json::json!({ "command": arg });
+        let expansions = t.append(&assistant(vec![ContentBlock::tool_use(
+            "c1",
+            "bash",
+            input.clone(),
+        )]));
+        let [expansion] = &expansions[..] else {
+            panic!("the note needs a call to ride on");
+        };
+        assert_eq!(expansion.input.as_ref().unwrap(), &input);
+        assert!(expansion.notes[0].contains(KEPT_AS_TYPED));
+        assert_eq!(t.reuse().instances, 0);
+        assert!(matches!(t.expand(arg).unwrap(), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn a_kept_bracket_is_noted_beside_a_real_paste() {
+        let mut t = with_draft();
+        let expansions = t.append(&assistant(vec![ContentBlock::tool_use(
+            "c1",
+            "bash",
+            serde_json::json!({ "command": "⟦}⟧ ⟦fn handle(req…}⟧" }),
+        )]));
+        let [expansion] = &expansions[..] else {
+            panic!("one call expands");
+        };
+        assert_eq!(
+            expansion.input.as_ref().unwrap()["command"],
+            format!("⟦}}⟧ {DRAFT_TRIMMED}")
+        );
+        assert_eq!(expansion.notes.len(), 2);
+        assert!(expansion.notes[0].contains(KEPT_AS_TYPED));
+        assert_eq!(t.reuse().instances, 1, "only the paste counts");
     }
 
     #[test]
