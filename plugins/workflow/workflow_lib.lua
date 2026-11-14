@@ -41,6 +41,19 @@ function M.validate_name(name)
   return nil
 end
 
+--- Untyped tool parameters can arrive JSON-encoded — models stringify object
+--- arguments and the host only re-parses typed ones — so decode before use.
+--- Anything that does not decode to a table passes through untouched.
+function M.as_table(v)
+  if type(v) == "string" then
+    local ok, decoded = pcall(maki.json.decode, v)
+    if ok and type(decoded) == "table" then
+      return decoded
+    end
+  end
+  return v
+end
+
 local function validate_schema(field, schema)
   if type(schema) ~= "table" or schema.type ~= "object" then
     return field .. " must be a JSON Schema with root type object"

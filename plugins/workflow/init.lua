@@ -478,6 +478,9 @@ for _, action in ipairs(ACTIONS) do
 end
 
 local function handler(input, ctx)
+  input.input_schema = lib.as_table(input.input_schema)
+  input.output_schema = lib.as_table(input.output_schema)
+  input.input = lib.as_table(input.input)
   if not VALID_ACTION[input.action] then
     return fail("action must be one of: " .. table.concat(ACTIONS, ", "))
   end

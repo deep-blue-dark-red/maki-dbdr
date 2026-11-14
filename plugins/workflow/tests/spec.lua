@@ -57,6 +57,15 @@ case("validate_name_accepts_and_rejects", function()
   assert(lib.validate_name(string.rep("a", 65)), "overlong rejected")
 end)
 
+case("as_table_decodes_stringified_objects_only", function()
+  eq(lib.as_table('{"type":"object"}').type, "object")
+  local t = { type = "object", properties = {} }
+  eq(lib.as_table(t), t, "tables pass through by identity")
+  eq(lib.as_table("not json"), "not json")
+  eq(lib.as_table(nil), nil)
+  eq(lib.as_table('["array"]')[1], "array")
+end)
+
 case("new_manifest_fills_defaults_and_validates", function()
   local mf, err = lib.new_manifest({
     name = "triage",
