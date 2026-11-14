@@ -1676,6 +1676,45 @@ mod tests {
         });
     }
 
+    /// A call answered without running (here a paste that resolves to
+    /// nothing) must not jump behind the calls that ran.
+    #[test]
+    fn tool_results_keep_the_order_of_the_calls() {
+        smol::block_on(async {
+            let glob = |id: &str, pattern: &str| {
+                ContentBlock::tool_use(
+                    id,
+                    "glob",
+                    serde_json::json!({"pattern": pattern, "path": "/tmp"}),
+                )
+            };
+            let responses = vec![
+                StreamResponse {
+                    stop_reason: Some(StopReason::ToolUse),
+                    ..assistant_response(vec![
+                        glob("skipped", "⟦never written…anywhere⟧"),
+                        glob("ran", "*.nonexistent_test_xyz"),
+                    ])
+                },
+                text_response(StopReason::EndTurn),
+            ];
+            let mut history = History::new(Vec::new());
+            let (mut agent, _event_rx) = make_agent(MockProvider::new(responses), &mut history);
+            agent.run(default_input()).await.unwrap();
+
+            let answered: Vec<&str> = history
+                .as_slice()
+                .iter()
+                .flat_map(|m| &m.content)
+                .filter_map(|b| match b {
+                    ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(answered, ["skipped", "ran"]);
+        });
+    }
+
     fn has_event(events: &[Envelope], predicate: impl Fn(&AgentEvent) -> bool) -> bool {
         events.iter().any(|e| predicate(&e.event))
     }

@@ -922,6 +922,8 @@ pub(super) async fn process_tool_calls(
         .map(|(id, name, input)| (id.to_owned(), name.to_owned(), input.clone()))
         .collect();
 
+    let call_order: Vec<String> = tool_uses.iter().map(|(id, _, _)| id.clone()).collect();
+
     // History keeps the call as written; the run gets its pastes and drafts
     // filled in, which is why expansion precedes `strip_why` below.
     let mut expansions: HashMap<String, ToolExpansion> = history
@@ -1047,8 +1049,11 @@ pub(super) async fn process_tool_calls(
         results.push(parts);
     }
 
+    // Skipped calls answered at once and the rest as they finished, so the
+    // results go back in the order the model made the calls.
     let mut all_results = results;
     all_results.extend(immediate_parts);
+    all_results.sort_by_key(|parts| call_order.iter().position(|id| *id == parts.id));
     let tool_msg = crate::types::tool_results_from_parts(all_results);
     event_tx.send(AgentEvent::ToolResultsSubmitted {
         message: Box::new(tool_msg.clone()),
