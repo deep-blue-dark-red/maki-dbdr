@@ -1,6 +1,10 @@
 use std::mem;
 use std::sync::Arc;
 
+use unicode_width::UnicodeWidthStr;
+
+use crate::components::tool_palette::fit_width;
+
 use crossterm::event::{KeyCode, KeyEvent};
 use maki_agent::command::CustomCommand;
 use maki_agent::{McpPromptInfo, McpSnapshotReader};
@@ -655,16 +659,20 @@ impl CommandPalette {
         const GAP: usize = 2;
         let max_name = filtered
             .iter()
-            .map(|item| self.item_name(item).len())
+            .map(|item| self.item_name(item).width())
             .max()
             .unwrap_or(0);
         let max_desc = filtered
             .iter()
-            .map(|item| self.item_description(item).len())
+            .map(|item| self.item_description(item).width())
             .max()
             .unwrap_or(0);
         const PAD: usize = 1;
-        let popup_width = (PAD + max_name + GAP + max_desc + PAD) as u16;
+        // The terminal edge is the only hard cap: the description column
+        // gives way so rows end on an ellipsis instead of clipping mid-word.
+        let avail = input_area.width as usize;
+        let desc_w = max_desc.min(avail.saturating_sub(PAD + max_name + GAP + PAD));
+        let popup_width = (PAD + max_name + GAP + desc_w + PAD).min(avail) as u16;
 
         let popup = Rect {
             x: input_area.x,
@@ -679,9 +687,9 @@ impl CommandPalette {
             .enumerate()
             .map(|(i, m)| {
                 let name = self.item_name(m);
-                let desc = self.item_description(m);
                 let selected = i == self.selected;
-                let name_pad = max_name - name.len() + GAP;
+                let name_pad = max_name - name.width() + GAP;
+                let desc = fit_width(self.item_description(m), desc_w);
 
                 if selected {
                     let s = t.item_selected;

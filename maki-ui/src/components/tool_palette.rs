@@ -25,6 +25,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Clear, Paragraph},
 };
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::user_tool::{SchemaProp, is_param_name, schema_props};
 use crate::theme;
@@ -58,7 +59,11 @@ struct ToolItem {
 #[derive(Clone)]
 enum Detail {
     Text,
-    Typed { type_name: String, rest: String },
+    /// The detail starts with the type token; it renders in `inline_code`,
+    /// the rest dim.
+    Typed {
+        type_name: String,
+    },
 }
 
 struct Match {
@@ -248,14 +253,9 @@ impl ToolPalette {
                     .filter(|prop| !used.contains(&prop.name.as_str()))
                     .map(|prop| {
                         let detail = prop_detail(&prop);
-                        let type_name = prop.type_name.clone();
                         ToolItem {
                             kind: Detail::Typed {
-                                type_name,
-                                rest: detail
-                                    .strip_prefix(&prop.type_name)
-                                    .unwrap_or(&detail)
-                                    .to_owned(),
+                                type_name: prop.type_name.clone(),
                             },
                             insert: None,
                             detail,
@@ -441,22 +441,26 @@ impl ToolPalette {
         let max_name = self
             .filtered
             .iter()
-            .map(|m| self.items[m.index].name.len())
+            .map(|m| self.items[m.index].name.width())
             .max()
             .unwrap_or(0);
         let max_detail = self
             .filtered
             .iter()
-            .map(|m| self.items[m.index].detail.chars().count())
+            .map(|m| self.items[m.index].detail.width())
             .max()
             .unwrap_or(0);
         const PAD: usize = 1;
-        let popup_width = (PAD + max_name + GAP + max_detail + PAD) as u16;
+        // The terminal edge is the only hard cap: the detail column gives way
+        // so rows end on an ellipsis instead of clipping mid-description.
+        let avail = input_area.width as usize;
+        let detail_w = max_detail.min(avail.saturating_sub(PAD + max_name + GAP + PAD));
+        let popup_width = (PAD + max_name + GAP + detail_w + PAD).min(avail) as u16;
 
         let popup = Rect {
             x: input_area.x,
             y: input_area.y.saturating_sub(popup_height),
-            width: popup_width.min(input_area.width),
+            width: popup_width,
             height: popup_height,
         };
 
@@ -468,7 +472,8 @@ impl ToolPalette {
             .map(|(i, m)| {
                 let item = &self.items[m.index];
                 let selected = i == self.selected;
-                let name_pad = max_name - item.name.chars().count() + GAP;
+                let name_pad = max_name - item.name.width() + GAP;
+                let shown = fit_width(&item.detail, detail_w);
 
                 if selected {
                     let s = t.item_selected;
@@ -480,31 +485,20 @@ impl ToolPalette {
                         t.item_match_selected,
                     ));
                     spans.push(Span::styled(" ".repeat(name_pad), s));
-                    spans.push(Span::styled(item.detail.clone(), s));
+                    spans.push(Span::styled(shown, s));
                     spans.push(Span::styled(" ".repeat(PAD), s));
                     Line::from(spans)
                 } else {
-                    let (name_style, detail_spans) = match (&self.phase, &item.kind) {
-                        // A tool name wears the color tool names wear in the
-                        // transcript; a parameter wears the parameter scope
-                        // the user's syntax palette already defines. A
-                        // custom_tools registration is a script, so it wears
-                        // the code accent.
-                        (Phase::Name { .. }, _) if item.insert.is_some() => (
-                            t.inline_code,
-                            vec![Span::styled(item.detail.clone(), t.item_desc)],
-                        ),
-                        (Phase::Name { .. }, _) => {
-                            (t.tool, vec![Span::styled(item.detail.clone(), t.item_desc)])
-                        }
-                        (Phase::ArgKey { .. }, Detail::Typed { type_name, rest }) => (
-                            t.code_gutter,
-                            vec![
-                                Span::styled(type_name.clone(), t.inline_code),
-                                Span::styled(rest.clone(), t.item_desc),
-                            ],
-                        ),
-                        _ => (t.item, vec![Span::styled(item.detail.clone(), t.item_desc)]),
+                    // A tool name wears the color tool names wear in the
+                    // transcript; a parameter wears the parameter scope
+                    // the user's syntax palette already defines. A
+                    // custom_tools registration is a script, so it wears
+                    // the code accent.
+                    let name_style = match (&self.phase, &item.kind) {
+                        (Phase::Name { .. }, _) if item.insert.is_some() => t.inline_code,
+                        (Phase::Name { .. }, _) => t.tool,
+                        (Phase::ArgKey { .. }, Detail::Typed { .. }) => t.code_gutter,
+                        _ => t.item,
                     };
                     let mut spans = vec![Span::raw(" ".repeat(PAD))];
                     spans.extend(highlighted_spans(
@@ -514,7 +508,7 @@ impl ToolPalette {
                         t.item_match,
                     ));
                     spans.push(Span::raw(" ".repeat(name_pad)));
-                    spans.extend(detail_spans);
+                    spans.extend(detail_spans(item, &shown, t.item_desc, t.inline_code));
                     spans.push(Span::raw(" ".repeat(PAD)));
                     Line::from(spans)
                 }
@@ -663,6 +657,37 @@ fn collect_yaml_files(base: &Path, dir: &Path, depth: usize, out: &mut Vec<PathB
             out.push(rel.to_path_buf());
         }
     }
+}
+
+/// `s` cut to {max} display columns, ending on `…` when anything was cut.
+pub(crate) fn fit_width(s: &str, max: usize) -> String {
+    if s.width() <= max {
+        return s.to_owned();
+    }
+    let mut out: String = s
+        .chars()
+        .scan(0, |w, ch| {
+            let cw = ch.width().unwrap_or(0);
+            *w += cw;
+            (*w <= max.saturating_sub(1)).then_some(ch)
+        })
+        .collect();
+    out.push('…');
+    out
+}
+
+/// The (possibly fitted) detail as spans, splitting the leading type token
+/// back out for parameter rows.
+fn detail_spans(item: &ToolItem, shown: &str, dim: Style, code: Style) -> Vec<Span<'static>> {
+    if let Detail::Typed { type_name } = &item.kind
+        && shown.starts_with(type_name.as_str())
+    {
+        return vec![
+            Span::styled(type_name.clone(), code),
+            Span::styled(shown[type_name.len()..].to_owned(), dim),
+        ];
+    }
+    vec![Span::styled(shown.to_owned(), dim)]
 }
 
 fn highlighted_spans(
@@ -1028,5 +1053,85 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
+    }
+
+    const WIDE_TOOL: &str = "verywidetoolname";
+
+    /// Renders one popup row (0 = bottom) at a {width}-column terminal.
+    fn popup_row(p: &ToolPalette, width: u16, from_bottom: u16) -> String {
+        let backend = ratatui::backend::TestBackend::new(width, 50);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| p.view(f, Rect::new(0, 45, width, 5)))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let y = 44 - from_bottom;
+        (0..width)
+            .map(|x| buf[(x, y)].symbol().chars().next().unwrap_or(' '))
+            .collect::<String>()
+            .trim_end()
+            .to_owned()
+    }
+
+    fn wide_tool_palette(desc: &str) -> (TestCtx, ToolPalette) {
+        let ctx = TestCtx::new();
+        ctx.register_custom(WIDE_TOOL, &format!("description: {desc}\n"));
+        let mut p = ToolPalette::new();
+        ctx.sync(&mut p, &format!("${WIDE_TOOL}"));
+        assert!(p.is_active());
+        (ctx, p)
+    }
+
+    /// A row the terminal cannot hold gives up detail columns and ends on an
+    /// ellipsis; clipping mid-description leaves the width looking too short
+    /// for the text it contains.
+    #[test]
+    fn popup_narrow_terminal_shrinks_detail_to_an_ellipsis() {
+        let _guard = theme::test_read_lock();
+        let (_ctx, p) = wide_tool_palette(&"d".repeat(60));
+
+        let row = popup_row(&p, 120, 0);
+        assert!(
+            row.ends_with('d'),
+            "wide terminal shows the detail: {row:?}"
+        );
+
+        let row = popup_row(&p, 80, 0);
+        assert!(
+            row.ends_with('…'),
+            "cut detail ends on an ellipsis: {row:?}"
+        );
+        assert!(row.chars().count() <= 80);
+    }
+
+    /// Width is display width: a CJK description counts two columns a char,
+    /// and the old `chars().count()` sizing clipped its tail even on a
+    /// terminal wide enough to hold it.
+    #[test]
+    fn popup_width_counts_display_columns() {
+        let _guard = theme::test_read_lock();
+        let cjk: String = "世".repeat(40);
+        let (_ctx, p) = wide_tool_palette(&cjk);
+
+        let row = popup_row(&p, 120, 0);
+        assert!(row.ends_with('世'), "last wide char must survive: {row:?}");
+    }
+
+    /// The fitted detail keeps the parameter type token its own span.
+    #[test]
+    fn popup_typed_detail_fits_narrow_terminal() {
+        let _guard = theme::test_read_lock();
+        let ctx = TestCtx::new();
+        let mut p = ctx.palette();
+        ctx.sync(&mut p, &format!("${PROBE_A} "));
+
+        // `path` leads the list (required first) and carries a description.
+        let rows = 3;
+        let row = popup_row(&p, 24, rows - 1);
+        assert!(row.contains("path"), "name column survives: {row:?}");
+        assert!(
+            row.ends_with('…'),
+            "cut detail ends on an ellipsis: {row:?}"
+        );
     }
 }
