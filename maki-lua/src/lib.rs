@@ -117,14 +117,21 @@ pub mod test_support {
 
     /// Observes which requests an [`crate::EventHandle`] sends, without a
     /// running plugin host.
-    pub struct RequestProbe(flume::Receiver<crate::runtime::Request>);
+    pub struct RequestProbe(flume::Receiver<crate::runtime::Spanned>);
 
     impl RequestProbe {
+        fn next(&self) -> Option<crate::runtime::Request> {
+            self.0
+                .try_recv()
+                .ok()
+                .map(crate::runtime::Spanned::into_request)
+        }
+
         /// Next request as `(kind, clicks)`: `"click"` carries no clicks,
         /// `"click_fallback"` and `"restore"` carry their restore item's.
         pub fn try_recv(&self) -> Option<(&'static str, Vec<usize>)> {
             use crate::runtime::Request;
-            Some(match self.0.try_recv().ok()? {
+            Some(match self.next()? {
                 Request::ClickTool { fallback: None, .. } => ("click", Vec::new()),
                 Request::ClickTool {
                     fallback: Some(fb), ..
@@ -138,7 +145,7 @@ pub mod test_support {
         /// other requests.
         pub fn try_recv_command(&self) -> Option<(String, String, u8)> {
             use crate::runtime::Request;
-            while let Ok(req) = self.0.try_recv() {
+            while let Some(req) = self.next() {
                 if let Request::RunCommand {
                     command,
                     args,
@@ -158,7 +165,7 @@ pub mod test_support {
         /// edit without this.
         pub fn try_recv_keybind(&self) -> Option<Key> {
             use crate::runtime::Request;
-            while let Ok(req) = self.0.try_recv() {
+            while let Some(req) = self.next() {
                 if let Request::RunKeybindCallback { ticket } = req {
                     return Some(ticket.key());
                 }
@@ -169,7 +176,7 @@ pub mod test_support {
         /// Next queued restore item, skipping other requests.
         pub fn try_recv_restore_item(&self) -> Option<crate::RestoreItem> {
             use crate::runtime::Request;
-            while let Ok(req) = self.0.try_recv() {
+            while let Some(req) = self.next() {
                 if let Request::RestoreToolAsync { item, .. } = req {
                     return Some(item);
                 }
@@ -180,7 +187,7 @@ pub mod test_support {
         /// Next fired autocmd as `(event, data)`, skipping other requests.
         pub fn try_recv_autocmd(&self) -> Option<(String, serde_json::Value)> {
             use crate::runtime::Request;
-            while let Ok(req) = self.0.try_recv() {
+            while let Some(req) = self.next() {
                 if let Request::FireAutocmd { event, data } = req {
                     return Some((event, data));
                 }
@@ -191,7 +198,7 @@ pub mod test_support {
         /// Next `SessionEnd` request as the session being left behind and why.
         pub fn try_recv_end_session(&self) -> Option<(MakiId, SessionEndReason)> {
             use crate::runtime::Request;
-            while let Ok(req) = self.0.try_recv() {
+            while let Some(req) = self.next() {
                 if let Request::EndSession(end) = req {
                     return Some((end.session, end.reason));
                 }
@@ -201,7 +208,7 @@ pub mod test_support {
     }
 
     pub fn probed_event_handle() -> (crate::EventHandle, RequestProbe) {
-        let (tx, rx) = flume::unbounded();
+        let (tx, rx) = crate::runtime::RequestTx::channel();
         (crate::EventHandle::probed_for_test(tx), RequestProbe(rx))
     }
 

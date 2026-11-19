@@ -45,12 +45,13 @@ use maki_shmem::control::{AckResult, Command};
 use maki_storage::StateDir;
 use maki_storage::id::{MakiId, MakiIdParseError, SessionRef};
 use maki_storage::model::persist_model;
+use maki_storage::session_span::session_span;
 use maki_storage::sessions::normalize_title;
 use ratatui::backend::Backend;
 use ratatui::layout::Rect;
 use serde_json::json;
 use std::str::FromStr;
-use tracing::{info, warn};
+use tracing::{Span, info, warn};
 
 use crate::agent::{
     AgentHandles, ModelSlot, ModelSlots,
@@ -375,6 +376,10 @@ struct SessionRuntime {
 impl SessionRuntime {
     fn id(&self) -> MakiId {
         self.app.state.session.id
+    }
+
+    fn span(&self) -> Span {
+        session_span(&self.id().to_string())
     }
 
     /// New work cancels an `exit_on_done` exit still waiting on its drain.
@@ -1227,6 +1232,7 @@ impl<'t> EventLoop<'t> {
                 continue;
             }
             rt.last_status = status;
+            let _session = rt.span().entered();
             handle.fire_autocmd(
                 "SessionStatusChanged",
                 json!({
@@ -1266,6 +1272,7 @@ impl<'t> EventLoop<'t> {
         let handle = &self.ctx.lua_event_handle;
         for rt in &mut self.sessions {
             let session_id = rt.app.state.session.id;
+            let _session = rt.span().entered();
             diff_task_states(&mut rt.last_tasks, rt.app.task_states(), |task| {
                 handle.fire_autocmd(
                     "TaskStatusChanged",
@@ -1299,6 +1306,7 @@ impl<'t> EventLoop<'t> {
         let (session_id, task_id) = current;
         let switched = previous_session.is_some() && previous_session != Some(session_id);
         let eh = &self.ctx.lua_event_handle;
+        let _session = rt.span().entered();
         if previous_session != Some(session_id) {
             let mut data = json!({ "session_id": session_id });
             if let Some(id) = previous_session {
@@ -1773,6 +1781,10 @@ impl<'t> EventLoop<'t> {
     }
 
     fn dispatch(&mut self, idx: usize, actions: Vec<Action>) {
+        if actions.is_empty() {
+            return;
+        }
+        let _session = self.sessions[idx].span().entered();
         for action in actions {
             self.handle_action(idx, action);
         }
@@ -1987,11 +1999,18 @@ impl<'t> EventLoop<'t> {
             }
             Action::RunLogsCommand => {
                 let settings = crate::components::settings_picker::UserSettings::load();
-                let log_path = maki_storage::paths::logs_dir()
-                    .unwrap_or_else(|_| self.sessions[idx].app.storage.path().to_path_buf())
-                    .join("maki.log");
+                let session_id = self.sessions[idx].app.state.session.id.to_string();
+                let log_path = match maki_storage::log::session_log_path(&session_id) {
+                    Ok(path) => path,
+                    Err(e) => {
+                        self.sessions[idx]
+                            .app
+                            .flash(format!("Failed to resolve the log path: {e}"));
+                        return;
+                    }
+                };
                 let log_path_str = log_path.to_string_lossy();
-                let cmd_string = logs_command(settings.log_command.as_deref(), binary_on_path(JLF));
+                let cmd_string = logs_command(settings.log_command.as_deref());
                 let cmd_string = cmd_string
                     .replace("<path>", &log_path_str)
                     .replace("alog", &log_path_str)
@@ -2189,24 +2208,12 @@ fn scroll_delta(kind: MouseEventKind, lines: u32) -> i32 {
     }
 }
 
-/// Soft PATH lookup for an optional helper binary; `/logs` uses it to detect
-/// a configured formatter (e.g. `jlf`) that was never installed.
-fn binary_on_path(binary: &str) -> bool {
-    let Some(paths) = std::env::var_os("PATH") else {
-        return false;
-    };
-    let suffix = if cfg!(windows) { ".exe" } else { "" };
-    std::env::split_paths(&paths).any(|dir| dir.join(format!("{binary}{suffix}")).is_file())
-}
-
 /// Resolves the `/logs` shell command: honors the user's `log_command`, but
-/// falls back to the plain pager when it references a formatter that is not
-/// on PATH, so a missing `jlf` cannot break log viewing.
-fn logs_command(configured: Option<&str>, formatter_on_path: bool) -> String {
+/// a saved command that still pipes through `jlf`, a JSON formatter, falls
+/// back to the plain pager now that logs are text.
+fn logs_command(configured: Option<&str>) -> String {
     match configured {
-        Some(cmd) if !cmd.trim().is_empty() && (!cmd.contains(JLF) || formatter_on_path) => {
-            cmd.to_string()
-        }
+        Some(cmd) if !cmd.trim().is_empty() && !cmd.contains(JLF) => cmd.to_string(),
         _ => LOG_VIEWER_FALLBACK.to_string(),
     }
 }
@@ -2220,7 +2227,7 @@ mod tests {
     use maki_providers::TokenUsage;
     use test_case::test_case;
 
-    const DEFAULT_LOG_COMMAND: &str = "tail -n 30 alog | jlf -c | less -R";
+    const JLF_LOG_COMMAND: &str = "tail -n 30 alog | jlf -c | less -R";
 
     /// Backgrounding must slow clock-driven repaints without silencing the
     /// motion flag: a spinner that stops reporting movement never gets the
@@ -2395,12 +2402,11 @@ mod tests {
         assert_eq!(text, [Some(SHELL_RESULT), Some(OBSERVATION)]);
     }
 
-    #[test_case(None, false => LOG_VIEWER_FALLBACK; "unset log_command uses pager fallback")]
-    #[test_case(Some("   "), false => LOG_VIEWER_FALLBACK; "blank log_command uses pager fallback")]
-    #[test_case(Some(DEFAULT_LOG_COMMAND), false => LOG_VIEWER_FALLBACK; "missing jlf falls back to pager")]
-    #[test_case(Some(DEFAULT_LOG_COMMAND), true => DEFAULT_LOG_COMMAND; "installed jlf keeps the pipeline")]
-    #[test_case(Some("tail -n 30 alog | less -R"), false => "tail -n 30 alog | less -R"; "formatter-free command is untouched")]
-    fn logs_command_resolves(configured: Option<&str>, formatter_on_path: bool) -> String {
-        logs_command(configured, formatter_on_path)
+    #[test_case(None => LOG_VIEWER_FALLBACK; "unset log_command uses pager fallback")]
+    #[test_case(Some("   ") => LOG_VIEWER_FALLBACK; "blank log_command uses pager fallback")]
+    #[test_case(Some(JLF_LOG_COMMAND) => LOG_VIEWER_FALLBACK; "saved jlf pipeline falls back to pager")]
+    #[test_case(Some("tail -n 30 alog | less -R") => "tail -n 30 alog | less -R"; "formatter-free command is untouched")]
+    fn logs_command_resolves(configured: Option<&str>) -> String {
+        logs_command(configured)
     }
 }

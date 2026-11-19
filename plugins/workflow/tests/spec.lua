@@ -54,7 +54,14 @@ case("validate_name_accepts_and_rejects", function()
   assert(lib.validate_name("1abc"), "leading digit rejected")
   assert(lib.validate_name("Has Space"), "uppercase and space rejected")
   assert(lib.validate_name("a/b"), "slash rejected")
+  assert(lib.validate_name("../outside"), "traversal rejected")
   assert(lib.validate_name(string.rep("a", 65)), "overlong rejected")
+end)
+
+case("dir_of_refuses_names_outside_the_registry", function()
+  eq(lib.dir_of("../outside"), nil)
+  eq(lib.dir_of("nested/name"), nil)
+  eq(lib.dir_of(""), nil)
 end)
 
 case("as_table_decodes_stringified_objects_only", function()
@@ -97,6 +104,119 @@ case("new_manifest_fills_defaults_and_validates", function()
     timeout_secs = 2,
   })
   assert(timeout_err and timeout_err:find("timeout", 1, true), "short timeout rejected")
+end)
+
+case("book_subtasks_counts_names_and_omits_an_empty_list", function()
+  local ran = record()
+  lib.book_subtasks(ran, { "classify", lib.UNNAMED_SUBTASK })
+  eq(ran.subtask_calls, 2)
+  eq(ran.subtasks[1], "classify")
+  eq(ran.subtasks[2], lib.UNNAMED_SUBTASK)
+
+  local agentless = record()
+  lib.book_subtasks(agentless, {})
+  eq(agentless.subtask_calls, 0)
+  eq(agentless.subtasks, nil)
+end)
+
+case("costs_come_from_the_last_usage_line_of_each_call", function()
+  eq(lib.parse_cost("12.3k↑ 1.2k↓ Σ$0.012"), 0.012)
+  eq(lib.parse_cost("12.3k↑ 1.2k↓"), nil, "an unpriced model reports no cost")
+  eq(lib.sum_costs({ [1] = "1k↑ 1k↓ Σ$0.250", [3] = "2k↑ 1k↓ Σ$0.500", [2] = "9↑ 9↓" }), 0.75)
+  eq(lib.sum_costs({}), nil, "an agentless run carries no cost")
+end)
+
+case("case_from_record_pins_output_only_for_an_ok_run", function()
+  local pinned = lib.case_from_record(record({ input = { text = "boom" } }))
+  eq(pinned.name, "run-20261101-120000-0001")
+  eq(pinned.input.text, "boom")
+  eq(pinned.expect.label, "bug")
+
+  local open = lib.case_from_record(record({ status = lib.STATUS_INVALID_OUTPUT, output = nil }))
+  eq(open.expect, nil)
+end)
+
+case("find_record_returns_the_run_or_nil", function()
+  local records = { record({ id = "a" }), record({ id = "b", version = 2 }) }
+  eq(lib.find_record(records, "b").version, 2)
+  eq(lib.find_record(records, "missing"), nil)
+end)
+
+case("fold_repeats_passes_only_when_every_repeat_does", function()
+  local steady = lib.fold_repeats("c", {
+    record({ subtask_calls = 1, duration_ms = 100, cost = 0.25 }),
+    record({ subtask_calls = 2, duration_ms = 200, cost = 0.5 }),
+  })
+  eq(steady.pass, true)
+  eq(steady.passes, 2)
+  eq(steady.subtask_calls, 3)
+  eq(steady.duration_ms, 300)
+  eq(steady.cost, 0.75)
+  eq(steady.status, lib.STATUS_OK)
+
+  local flaky = lib.fold_repeats("c", {
+    record({ subtask_calls = 0, cost = false }),
+    record({ status = lib.STATUS_CHECK_FAILED, error = "too long", subtask_calls = 0, cost = false }),
+  })
+  eq(flaky.pass, false)
+  eq(flaky.passes, 1)
+  eq(flaky.runs, 2)
+  eq(flaky.status, lib.STATUS_CHECK_FAILED)
+  eq(flaky.error, "too long")
+  eq(flaky.cost, nil)
+end)
+
+case("render_trace_lists_calls_with_results_and_skips_its_own", function()
+  local trace, calls = lib.render_trace({
+    { role = "user", kind = "turn", content = { { type = "text", text = "label the\nnew issues" } } },
+    { role = "user", kind = "turn", hidden = true, content = { { type = "text", text = "nudge" } } },
+    {
+      role = "assistant",
+      kind = "turn",
+      content = {
+        { type = "tool_use", id = "c1", name = "bash", input = { command = "gh issue list" } },
+        { type = "tool_use", id = "c2", name = "workflow", input = { action = "list" } },
+        { type = "tool_use", id = "c3", name = "read", input = { path = "/x" } },
+      },
+    },
+    {
+      role = "user",
+      kind = "turn",
+      content = {
+        { type = "tool_result", tool_use_id = "c1", content = "12 open" },
+        {
+          type = "tool_result",
+          tool_use_id = "c3",
+          content = { { type = "text", text = "no such file" } },
+          is_error = true,
+        },
+      },
+    },
+  })
+  eq(calls, 2)
+  has(trace, "> label the new issues")
+  has(trace, '1. `bash` {"command":"gh issue list"}')
+  has(trace, "   ok: 12 open")
+  has(trace, "2. `read`")
+  has(trace, "   error: no such file")
+  assert(not trace:find("nudge", 1, true), "hidden turns stay out")
+  assert(not trace:find("workflow", 1, true), "the capture's own tool stays out")
+end)
+
+case("hint_line_names_workflows_and_caps_the_list", function()
+  eq(lib.hint_line({}), nil)
+  eq(
+    lib.hint_line({
+      { name = "digest", manifest = manifest() },
+      { name = "triage", manifest = manifest({ agentless = true }) },
+    }),
+    "digest, triage [agentless]"
+  )
+  local many = {}
+  for i = 1, 23 do
+    many[i] = { name = "w" .. i, manifest = manifest() }
+  end
+  has(lib.hint_line(many), "w20, and 3 more")
 end)
 
 case("run_id_is_timestamp_plus_hex", function()
@@ -219,6 +339,19 @@ case("parse_case_shapes_and_errors", function()
   assert(json_err, "invalid JSON rejected")
   local _, input_err = lib.parse_case('{"name": "x"}', "noinput.json")
   assert(input_err and input_err:find("input", 1, true), "missing input rejected")
+end)
+
+case("parse_case_keeps_a_check_and_rejects_a_non_string_one", function()
+  local c = lib.parse_case('{"input":{},"check":"return True"}', "a.json")
+  eq(c.check, "return True")
+  local _, err = lib.parse_case('{"input":{},"check":5}', "a.json")
+  has(err, "check must be a string")
+end)
+
+case("run_check_passes_on_true_and_explains_anything_else", function()
+  eq(harness.run_check('return OUTPUT["n"] > INPUT["floor"]', { floor = 1 }, { n = 2 }), nil)
+  has(harness.run_check('return OUTPUT["n"] > INPUT["floor"]', { floor = 5 }, { n = 2 }), "check returned")
+  has(harness.run_check('assert OUTPUT["n"] == 3, "n is off"', {}, { n = 2 }), "check raised")
 end)
 
 case("resolve_in_dir_contains_paths", function()

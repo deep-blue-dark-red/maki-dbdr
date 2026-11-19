@@ -11,6 +11,7 @@ serde_json = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 etcetera = { workspace = true }
 bs58 = { workspace = true }
 fs4 = { workspace = true }

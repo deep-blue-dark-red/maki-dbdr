@@ -25,7 +25,7 @@ use crate::plugin_permissions::{
 };
 use crate::runtime::{
     self, ClickFallback, ConfigScope, EndSession, LoadChunk, LoadContext, LuaThread, Request,
-    RestoreItem,
+    RequestTx, RestoreItem,
 };
 use maki_agent::SessionEndReason;
 use maki_agent::prompt::ResolvedSlots;
@@ -393,8 +393,8 @@ impl PluginHost {
     pub fn begin_shutdown(&mut self) {
         self.inner.shutdown.store(true, Ordering::Release);
         let _ = self.inner.prio_tx.send(Request::Shutdown);
-        self.inner.tx = flume::unbounded().0;
-        self.inner.prio_tx = flume::unbounded().0;
+        self.inner.tx = RequestTx::channel().0;
+        self.inner.prio_tx = RequestTx::channel().0;
     }
 
     /// Boots the runtime and loads every bundled plugin into `registry`, the
@@ -1066,9 +1066,9 @@ impl PluginHost {
 
 #[derive(Clone)]
 pub struct EventHandle {
-    tx: flume::Sender<Request>,
+    tx: RequestTx,
     /// User-initiated requests bypass queued bulk work (session restores).
-    prio_tx: flume::Sender<Request>,
+    prio_tx: RequestTx,
     /// Published by the Lua thread and read without touching it: whether
     /// asking a chain can change the answer at all.
     layered: Arc<LayeredTools>,
@@ -1078,10 +1078,10 @@ pub struct EventHandle {
 }
 
 impl EventHandle {
-    pub(crate) fn from_tx(tx: flume::Sender<Request>) -> Self {
+    pub(crate) fn from_tx(tx: RequestTx) -> Self {
         Self {
             tx,
-            prio_tx: flume::unbounded().0,
+            prio_tx: RequestTx::channel().0,
             layered: Arc::default(),
             loaded: LoadedPluginsReader::empty(),
         }
@@ -1095,7 +1095,7 @@ impl EventHandle {
     /// A handle no runtime answers: UI-only consumers (the attach viewer) use
     /// it so autocmds and restore requests no-op instead of queueing.
     pub fn disconnected() -> Self {
-        Self::from_tx(flume::unbounded().0)
+        Self::from_tx(RequestTx::channel().0)
     }
 
     /// The same handle, reading {loaded} instead, for a test that drives the
@@ -1180,7 +1180,7 @@ impl EventHandle {
     /// channel so a `RequestProbe` sees every request, including the
     /// `prio_tx`-routed commands and keybind callbacks that `from_tx`
     /// would route to a disconnected channel.
-    pub(crate) fn probed_for_test(shared: flume::Sender<Request>) -> Self {
+    pub(crate) fn probed_for_test(shared: RequestTx) -> Self {
         Self {
             tx: shared.clone(),
             prio_tx: shared,
@@ -1604,8 +1604,8 @@ mod tests {
 
     #[test]
     fn run_command_sends_correct_request() {
-        let (prio_tx, prio_rx) = flume::bounded(8);
-        let (tx, _rx) = flume::bounded(8);
+        let (prio_tx, prio_rx) = RequestTx::channel();
+        let (tx, _rx) = RequestTx::channel();
         let handle = EventHandle {
             tx,
             prio_tx,
@@ -1618,7 +1618,7 @@ mod tests {
             "world".into(),
             2,
         );
-        let req = prio_rx.try_recv().unwrap();
+        let req = prio_rx.try_recv().unwrap().into_request();
         match req {
             Request::RunCommand {
                 plugin,

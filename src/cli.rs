@@ -242,6 +242,11 @@ pub enum Command {
     },
     /// Run the outline tool on a file to see how it looks like
     Outline { path: String },
+    /// Run and inspect registered workflows without a model
+    Workflow {
+        #[command(subcommand)]
+        action: WorkflowAction,
+    },
     /// Manage MCP server authentication
     Mcp {
         #[command(subcommand)]
@@ -297,6 +302,42 @@ pub enum Command {
     Trust {
         #[command(subcommand)]
         action: TrustAction,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum WorkflowAction {
+    /// List every workflow with its version and success rate
+    List,
+    /// Show a workflow's manifest and recent runs
+    Show {
+        name: String,
+        /// How many recent runs to list
+        #[arg(long)]
+        runs: Option<u32>,
+    },
+    /// Run a workflow and print its output, with no session and no model turn
+    Run {
+        name: String,
+        /// Run input as a JSON object
+        #[arg(short, long, default_value = "{}")]
+        input: String,
+        /// Run budget in seconds
+        #[arg(long)]
+        timeout: Option<u32>,
+    },
+    /// Run a workflow's test cases
+    Test {
+        name: String,
+        /// Times to run each case
+        #[arg(long)]
+        repeat: Option<u32>,
+    },
+    /// Turn a past run into a test case
+    Case {
+        name: String,
+        /// Run id, as listed by `show`
+        run_id: String,
     },
 }
 

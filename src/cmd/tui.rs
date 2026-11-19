@@ -367,11 +367,8 @@ pub fn run(mut cli: Cli) -> Result<()> {
     }
 
     setup::init_logging(&stack.config);
-    // A distinct, one-time-per-process marker: `maki.log` is one shared,
-    // append-only file across every run, with no session id on most lines
-    // (only headless mode's persistence errors carry one). Without this,
-    // there's no way to isolate "just this session"'s logs from history —
-    // `log_command` greps backward for it to find where this run started.
+    // Logged outside any session, so it lands in the shared `maki.log` and
+    // marks where each process starts.
     tracing::info!(
         pid = std::process::id(),
         version = maki_storage::version::CURRENT,

@@ -20,10 +20,11 @@ use maki_agent::{
 use maki_config::ModelPolicy;
 use maki_lua::EventHandle;
 use maki_storage::id::SessionRef;
+use maki_storage::session_span::session_span;
 
 use self::run_cancels::RunCancels;
 use maki_providers::Message;
-use tracing::{info, warn};
+use tracing::{Instrument, info, warn};
 
 use crate::app::App;
 
@@ -263,6 +264,7 @@ fn spawn_agent_internal(
     let cancels = RunCancels::new();
     let subagent_cancels: Arc<CancelMap<String>> = Arc::new(CancelMap::new());
     let mailbox = SessionMailbox::register(resumed.id.id());
+    let span = session_span(resumed.id.as_str());
 
     let agent_loop = AgentLoop::new(
         Arc::clone(model_slot),
@@ -287,7 +289,7 @@ fn spawn_agent_internal(
         Arc::clone(&model_policy),
     );
 
-    let task = smol::spawn(agent_loop.run());
+    let task = smol::spawn(agent_loop.run().instrument(span));
 
     AgentHandles {
         agent_rx,

@@ -53,12 +53,15 @@ fn default_true() -> bool {
 }
 
 fn default_log_command() -> Option<String> {
-    Some("tail -n 30 alog | jlf -c | less -R".to_string())
+    Some(DEFAULT_LOG_COMMAND.to_string())
 }
 
 fn default_spinner_style() -> String {
     "braille".to_string()
 }
+
+/// Session logs are fixed-width text, so a pager is all they need.
+const DEFAULT_LOG_COMMAND: &str = "less +G alog";
 
 /// Default template for the user-turn prefix; `{n}` is replaced with the
 /// 1-based turn number. See [`UserSettings::user_prompt_prefix_template`].
@@ -71,7 +74,7 @@ impl Default for UserSettings {
             api_logging: true,
             show_reasoning: true,
             show_token_stats: true,
-            log_command: Some("tail -n 30 alog | jlf -c | less -R".to_string()),
+            log_command: default_log_command(),
             compact_tokens: None,
             skills_dirs: Vec::new(),
             export_path: None,

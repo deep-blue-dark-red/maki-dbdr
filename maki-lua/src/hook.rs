@@ -6,14 +6,13 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use flume::Sender;
 use maki_agent::agent::{AgentCall, AgentHook, AgentSlot};
 use maki_agent::tools::hook::{Authority, HookCall, HookStage, ToolHook, Verdict};
 use maki_agent::tools::registry::BoxFuture;
 use serde_json::{Value, json};
 
 use crate::api::slot::{ANY_TOOL, LayeredTools, host_slot_name};
-use crate::runtime::{HookRun, Request};
+use crate::runtime::{HookRun, Request, RequestTx};
 
 /// Every `agent.*` slot steers what the agent does next: the prompt it
 /// answers, whether it stops, what it remembers after a compaction. No
@@ -21,7 +20,7 @@ use crate::runtime::{HookRun, Request};
 const AGENT_SLOT_AUTHORITY: Authority = Authority::Unbounded;
 
 pub(crate) struct SlotHook {
-    pub(crate) tx: Sender<Request>,
+    pub(crate) tx: RequestTx,
     pub(crate) layered: Arc<LayeredTools>,
 }
 

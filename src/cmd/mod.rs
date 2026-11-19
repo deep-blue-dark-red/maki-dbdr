@@ -228,6 +228,17 @@ pub fn dispatch(cli: Cli) -> Result<()> {
         Some(Command::Outline { path }) => {
             subcmd::outline(&path, cli.no_plugins, cli.no_jit, trust_mode)?;
         }
+        Some(Command::Workflow { action }) => {
+            subcmd::workflow(
+                action,
+                cli.yolo,
+                &cli.allowed_tools,
+                &cli.disallowed_tools,
+                cli.no_plugins,
+                cli.no_jit,
+                trust_mode,
+            )?;
+        }
         Some(Command::Models { refresh }) => {
             subcmd::models(cli.no_plugins, cli.no_jit, refresh, trust_mode)?
         }

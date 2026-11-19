@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use flume::Sender;
 use maki_agent::permissions::is_universal_scope;
 use maki_agent::prompt::{PromptId, Slot, SlotKind, ValidNames};
 use maki_agent::tools::Tool;
@@ -39,7 +38,8 @@ use crate::api::util::ctx::{LuaCtx, RestoreCtx};
 use crate::api::util::pair::{Pair, try_pair};
 use crate::plugin_permissions::{MANIFEST_FILE, Permission, PluginPermissions};
 use crate::runtime::{
-    HintContent, LiveCtx, PromptHintCallbacks, PromptHintRegistration, Request, command_depth,
+    HintContent, LiveCtx, PromptHintCallbacks, PromptHintRegistration, Request, RequestTx,
+    command_depth,
 };
 
 const TOOL_NAME_MAX: usize = 64;
@@ -223,7 +223,7 @@ pub(crate) struct LuaTool {
     pub(crate) schema: &'static ParamSchema,
     pub(crate) audience: ToolAudience,
     pub(crate) kind: Option<Arc<str>>,
-    pub(crate) tx: Sender<Request>,
+    pub(crate) tx: RequestTx,
     pub(crate) plugin: Arc<str>,
     pub(crate) has_header_fn: bool,
     pub(crate) has_start_fn: bool,
@@ -334,7 +334,7 @@ struct LuaToolInvocation {
     has_header_fn: bool,
     has_start_fn: bool,
     input: Value,
-    tx: Sender<Request>,
+    tx: RequestTx,
     permission_state: PermissionState,
     mutable_path_field: Option<Arc<str>>,
     timeout: Option<Duration>,
@@ -1984,6 +1984,7 @@ pub(crate) fn coerce_tool_result(result: &LuaValue) -> ToolCallResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::Spanned;
 
     #[test_case::test_case("echo", true ; "simple_name")]
     #[test_case::test_case("tool123", true ; "trailing_digits")]
@@ -2096,7 +2097,7 @@ mod tests {
     }
 
     fn invocation(input: Value) -> LuaToolInvocation {
-        let (tx, _rx) = flume::unbounded();
+        let (tx, _rx) = RequestTx::channel();
         LuaToolInvocation {
             tool: Arc::from("test_tool"),
             plugin: Arc::from("test"),
@@ -2147,7 +2148,7 @@ mod tests {
             "required": ["url"],
         }))
         .unwrap();
-        let (tx, _rx) = flume::unbounded();
+        let (tx, _rx) = RequestTx::channel();
         LuaTool {
             name: Arc::from("test_tool"),
             description: "test".into(),
@@ -2256,7 +2257,7 @@ mod tests {
     #[test]
     fn needs_compute_fallback_on_failure() {
         // Closed channel → fallback to force_prompt
-        let (tx, rx) = flume::bounded(0);
+        let (tx, rx) = RequestTx::channel();
         drop(rx);
         let inv = LuaToolInvocation {
             tool: Arc::from("bash"),
@@ -2275,7 +2276,7 @@ mod tests {
         assert!(!scopes.scopes.is_empty());
 
         // Callback returns None → fallback to force_prompt
-        let (tx2, rx2) = flume::bounded(1);
+        let (tx2, rx2) = RequestTx::channel();
         let inv2 = LuaToolInvocation {
             tool: Arc::from("bash"),
             plugin: Arc::from("test"),
@@ -2289,7 +2290,9 @@ mod tests {
             has_start_fn: false,
         };
         std::thread::spawn(move || {
-            if let Ok(Request::ComputePermissionScopes { reply, .. }) = rx2.recv() {
+            if let Ok(Request::ComputePermissionScopes { reply, .. }) =
+                rx2.recv().map(Spanned::into_request)
+            {
                 let _ = reply.send(None);
             }
         });
@@ -2299,7 +2302,7 @@ mod tests {
 
     #[test]
     fn needs_compute_returns_callback_result() {
-        let (tx, rx) = flume::bounded(1);
+        let (tx, rx) = RequestTx::channel();
         let inv = LuaToolInvocation {
             tool: Arc::from("bash"),
             plugin: Arc::from("test"),
@@ -2313,7 +2316,9 @@ mod tests {
             has_start_fn: false,
         };
         std::thread::spawn(move || {
-            if let Ok(Request::ComputePermissionScopes { reply, .. }) = rx.recv() {
+            if let Ok(Request::ComputePermissionScopes { reply, .. }) =
+                rx.recv().map(Spanned::into_request)
+            {
                 let _ = reply.send(Some(PermissionScopes {
                     scopes: vec!["cargo".into(), "test".into()],
                     force_prompt: false,

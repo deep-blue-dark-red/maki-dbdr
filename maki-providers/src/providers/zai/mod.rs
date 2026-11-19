@@ -145,6 +145,8 @@ pub(crate) fn plan_gated_body(message: &str) -> bool {
 /// First GLM that takes thinking parameters at all. A floor instead of a prefix
 /// allowlist, so the next GLM gets thinking without us shipping a release.
 const THINKING_SINCE: (u32, u32) = (5, 2);
+/// GLM 5.3 dropped `xhigh` and `none`; thinking is always on.
+const LOW_HIGH_MAX_SINCE: (u32, u32) = (5, 3);
 
 #[derive(Deserialize)]
 struct QuotaResponse {
@@ -260,7 +262,7 @@ impl Provider for Zai {
             let (auth, mut body) = self.stream_body(&self.auth, model, messages, system, tools);
             if model.supports_thinking() {
                 opts.thinking
-                    .apply_reasoning_effort(&mut body, &dialect::GLM, model);
+                    .apply_reasoning_effort(&mut body, effort_dialect(model), model);
             }
             match self
                 .compat
@@ -312,11 +314,23 @@ fn glm_version(model_id: &str) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
+fn effort_dialect(model: &Model) -> &'static crate::EffortDialect<'static> {
+    if glm_version(&model.id).is_some_and(|v| v >= LOW_HIGH_MAX_SINCE) {
+        &dialect::GLM_53
+    } else {
+        &dialect::GLM
+    }
+}
+
 fn adjust_model(model: &mut Model) {
     let Some(version) = glm_version(&model.id) else {
         return;
     };
-    if version >= THINKING_SINCE {
+    if version >= LOW_HIGH_MAX_SINCE {
+        // Reasoning cannot be disabled: Off goes to the dialect's "low", so
+        // the model needs thinking headroom even when the user asked for none.
+        model.thinking_override = Some(ThinkingSupport::Required);
+    } else if version >= THINKING_SINCE {
         model.thinking_override = Some(ThinkingSupport::Yes);
     }
 }
@@ -336,9 +350,9 @@ mod tests {
     const LONG_CONTEXT: u32 = 1_000_000;
     const GLM_5_CONTEXT: u32 = 200_000;
 
-    #[test_case("zai/glm-5.3", Some(ThinkingSupport::Yes) ; "glm_5_3_supports_thinking")]
-    #[test_case("zai/glm-5.3-flash", Some(ThinkingSupport::Yes) ; "glm_5_3_flash_supports_thinking")]
-    #[test_case("zai/glm-5.4", Some(ThinkingSupport::Yes) ; "future_glm_stays_above_the_floor")]
+    #[test_case("zai/glm-5.3", Some(ThinkingSupport::Required) ; "glm_5_3_requires_thinking")]
+    #[test_case("zai/glm-5.3-flash", Some(ThinkingSupport::Required) ; "glm_5_3_flash_requires_thinking")]
+    #[test_case("zai/glm-5.4", Some(ThinkingSupport::Required) ; "future_glm_stays_above_the_floor")]
     #[test_case("zai/glm-5.2", Some(ThinkingSupport::Yes) ; "glm_5_2_supports_thinking")]
     #[test_case("zai/glm-5.1", None ; "glm_5_1_no_thinking")]
     #[test_case("zai/glm-5-code", None ; "glm_5_code_reads_as_5_0")]
@@ -347,6 +361,15 @@ mod tests {
         let mut model = Model::from_spec(spec).unwrap();
         adjust_model(&mut model);
         assert_eq!(model.thinking_override, expected);
+    }
+
+    #[test_case("zai/glm-5.3", true ; "glm_53")]
+    #[test_case("zai/glm-5.3-flash", true ; "glm_53_flash")]
+    #[test_case("zai/glm-5.4", true ; "future_glm")]
+    #[test_case("zai/glm-5.2", false ; "glm_52")]
+    fn effort_dialect_follows_model_version(spec: &str, low_high_max_only: bool) {
+        let model = Model::from_spec(spec).unwrap();
+        assert_eq!(effort_dialect(&model).off == Some("low"), low_high_max_only);
     }
 
     #[test_case("zai/glm-5.3", LONG_CONTEXT ; "glm_5_3_1m_context")]

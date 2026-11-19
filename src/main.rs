@@ -1,6 +1,7 @@
 mod chat;
 mod cli;
 mod cmd;
+mod log_format;
 mod print;
 mod project_trust;
 mod resume;

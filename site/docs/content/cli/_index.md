@@ -169,6 +169,20 @@ maki outline path/to/file.rs
 
 Runs the `outline` tool on a file and prints the skeleton, so you can see what the agent will get before a session. Builtin plugins always load here; `--no-plugins` only skips user `init.lua`.
 
+### `maki workflow`
+
+```bash
+maki workflow list
+maki workflow show issue_triage --runs 5
+maki workflow run issue_triage --input '{"text": "it segfaults on startup"}'
+maki workflow test issue_triage --repeat 3
+maki workflow case issue_triage 20261114-111454-c985
+```
+
+Runs the `workflow` tool directly, with no session and no model turn. An agentless [workflow](/docs/workflows/) costs no tokens this way, which makes it the form to put in cron or a shell script. The exit code is non-zero when a run or a test case fails.
+
+Tool calls made by the script follow your permission rules and your configured tool filters (`--allowed-tools` / `--disallowed-tools`). Nobody is there to answer a prompt, so a call that would ask is denied. Add an allow rule for what the workflow needs, or use `--yolo` (or `always_yolo` in your config) to approve prompts automatically. Explicit deny rules still win.
+
 ### `maki prompt`
 
 ```bash

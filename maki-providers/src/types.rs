@@ -664,19 +664,26 @@ pub mod dialect {
         adaptive: Some(High),
         off: None,
     };
-    /// Z.AI. GLM reasons by default, so Off sends "none" explicitly.
+    /// Z.AI GLM 5.2: reasons by default, so Off sends "none" explicitly.
     /// Only use behind `Model::supports_thinking`.
     pub const GLM: EffortDialect = EffortDialect {
-        supported: &[High, XHigh],
+        supported: &[Low, High, XHigh],
         adaptive: Some(High),
         off: Some(OFF),
     };
-    /// DeepSeek accepts only "max"; Adaptive keeps the model's own default
-    /// reasoning depth by sending no effort at all.
+    /// GLM 5.3+ forces reasoning on and accepts only low/high/max. Off asks
+    /// for the minimum effort, since thinking cannot be disabled.
+    pub const GLM_53: EffortDialect = EffortDialect {
+        supported: &[Low, High, Max],
+        adaptive: Some(High),
+        off: Some("low"),
+    };
+    /// DeepSeek supports low/high/max; Adaptive keeps the model's own
+    /// default reasoning depth by sending no effort at all.
     pub const DEEPSEEK: EffortDialect = EffortDialect {
-        supported: &[Max],
+        supported: &[Low, High, Max],
         adaptive: None,
-        off: None,
+        off: Some(OFF),
     };
     /// `output_config.effort` on Anthropic adaptive-thinking models. The API
     /// has native adaptive mode, so Adaptive sends no effort.
@@ -1450,9 +1457,10 @@ mod tests {
             &dialect::CODEX_5_1,
             &dialect::CODING_PLAN,
             &dialect::GPT_5_6,
-            &dialect::STANDARD,
+            &dialect::GPT_6,
             &dialect::HIGH_ONLY,
             &dialect::GLM,
+            &dialect::GLM_53,
             &dialect::DEEPSEEK,
             &dialect::ANTHROPIC_ADAPTIVE,
             &dialect::TENSORX,
@@ -1536,8 +1544,13 @@ mod tests {
     #[test_case(&dialect::GLM, ThinkingConfig::Off,          Some("none")  ; "glm_off_explicit_none")]
     #[test_case(&dialect::GLM, ThinkingConfig::Adaptive,     Some("high")  ; "glm_adaptive")]
     #[test_case(&dialect::GLM, ThinkingConfig::Effort(Max),  Some("xhigh") ; "glm_max_snaps_to_xhigh")]
+    #[test_case(&dialect::GLM_53, ThinkingConfig::Effort(Max),     Some("max") ; "glm_53_max")]
+    #[test_case(&dialect::GLM_53, ThinkingConfig::Effort(XHigh),   Some("high") ; "glm_53_xhigh_snaps_down")]
+    #[test_case(&dialect::GLM_53, ThinkingConfig::Off,             Some("low") ; "glm_53_off_is_minimum")]
+    #[test_case(&dialect::GLM_53, ThinkingConfig::Adaptive,        Some("high") ; "glm_53_adaptive")]
     #[test_case(&dialect::DEEPSEEK, ThinkingConfig::Adaptive,        None        ; "deepseek_adaptive_uses_api_default")]
-    #[test_case(&dialect::DEEPSEEK, ThinkingConfig::Effort(Minimal), Some("max") ; "deepseek_minimal")]
+    #[test_case(&dialect::DEEPSEEK, ThinkingConfig::Off,             Some("none") ; "deepseek_off_explicit_none")]
+    #[test_case(&dialect::DEEPSEEK, ThinkingConfig::Effort(Minimal), Some("low")  ; "deepseek_minimal_snaps_up")]
     #[test_case(&dialect::ANTHROPIC_ADAPTIVE, ThinkingConfig::Adaptive,      None         ; "anthropic_adaptive_is_native")]
     #[test_case(&dialect::ANTHROPIC_ADAPTIVE, ThinkingConfig::Effort(XHigh), Some("high") ; "anthropic_xhigh_snaps_down")]
     #[test_case(&dialect::TENSORX, ThinkingConfig::Off,             Some("none") ; "tensorx_off_explicit_none")]

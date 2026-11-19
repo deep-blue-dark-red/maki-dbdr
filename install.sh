@@ -3,7 +3,6 @@ set -eu
 
 REPO="deep-blue-dark-red/maki-dbdr"
 BINARY="maki"
-JLF_VERSION="0.3.1"
 
 github_curl() {
     token="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
@@ -195,17 +194,6 @@ main() {
     install_to "${tmp}/${bin_name}" "${INSTALL_DIR}"
     echo "${BINARY} ${tag} installed to ${INSTALL_DIR}/${bin_name}"
     install_lib "${tmp}/lib" "${INSTALL_DIR}/lib"
-
-    if ! command -v cargo > /dev/null 2>&1; then
-        echo "note: cargo not found; skipping jlf (/logs falls back to plain less without it)"
-    else
-        echo "installing jlf via cargo (may take a minute)..."
-        if cargo install jlf --version "${JLF_VERSION}" --locked; then
-            echo "jlf installed (formats /logs output)"
-        else
-            echo "note: jlf install failed; /logs falls back to plain less without it"
-        fi
-    fi
 
     if is_windows; then
         add_windows_user_path "${INSTALL_DIR}"

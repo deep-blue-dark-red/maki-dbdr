@@ -610,23 +610,30 @@ pub fn interpreter_ctx(
 /// Minimal ToolContext for CLI one-shot tool execution (e.g. `maki index`).
 /// Allows everything, sends events to a dummy channel, uses no model.
 pub fn cli_tool_ctx() -> ToolContext {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    cli_tool_ctx_with(Arc::new(PermissionManager::new(
+        maki_config::PermissionsConfig {
+            default: maki_config::DefaultEffect::Allow,
+            rules: vec![],
+            ..Default::default()
+        },
+        cwd.clone(),
+        ProjectConfig::discover(&cwd),
+        Arc::default(),
+    )))
+}
+
+/// [`cli_tool_ctx`] under the caller's permissions, for a one-shot that runs
+/// code the user did not type on the command line (`maki workflow run`).
+/// There is nobody to ask, so a call that would prompt is denied.
+pub fn cli_tool_ctx_with(permissions: Arc<PermissionManager>) -> ToolContext {
     let (tx, _rx) = flume::unbounded::<crate::Envelope>();
     let event_tx = crate::EventSender::new(tx, 0);
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     interpreter_ctx(
         &AgentMode::Build,
         &event_tx,
         CancelToken::none(),
-        Arc::new(PermissionManager::new(
-            maki_config::PermissionsConfig {
-                default: maki_config::DefaultEffect::Allow,
-                rules: vec![],
-                ..Default::default()
-            },
-            cwd.clone(),
-            ProjectConfig::discover(&cwd),
-            Arc::default(),
-        )),
+        permissions,
         FileAccess::fresh(),
         None,
         Arc::clone(ToolRegistry::global_arc()),

@@ -2019,7 +2019,7 @@ local dir = maki.env.config_dir()
 maki.env.logs_dir()
 ```
 
-Return the directory where maki writes its log files (`maki.log`).
+Return the directory where maki writes its log files (`session-logs/<id>.log`).
 Typically something like `~/.local/logs/maki`.
 
 Requires the `fs_read` [plugin permission](#plugin-permissions).

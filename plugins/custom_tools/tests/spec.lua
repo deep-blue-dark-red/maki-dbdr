@@ -58,6 +58,11 @@ local function case_tmp(name, fn)
   end)
 end
 
+-- A single project scope, the shape every pre-global test works against.
+local function scopes(root, meta_dir)
+  return { { root = root, meta_dir = meta_dir } }
+end
+
 case("safe_resolve_rejects_bad_paths", function()
   local bad = {
     { nil, "required" },
@@ -279,8 +284,8 @@ case("merge_meta_keeps_omitted_fields", function()
 end)
 
 case_tmp("format_list_empty_or_missing_says_no_tools", function(root, meta_dir)
-  eq(h.format_list(meta_dir, root), h.NO_TOOLS_MSG)
-  eq(h.format_list(meta_dir .. "_missing", root), h.NO_TOOLS_MSG)
+  eq(h.format_list(scopes(root, meta_dir)), h.NO_TOOLS_MSG)
+  eq(h.format_list(scopes(root, meta_dir .. "_missing")), h.NO_TOOLS_MSG)
 end)
 
 case_tmp("format_list_is_tool_centric", function(root, meta_dir)
@@ -295,7 +300,7 @@ case_tmp("format_list_is_tool_centric", function(root, meta_dir)
   write_tool(root, meta_dir, "git/pr.sh", { "git" }, "Open a pull request", "#!/bin/sh\npr\n")
   write_tool(root, meta_dir, "py/json.py", { "python" }, "Pretty-print JSON", "#!/usr/bin/env python3\n")
 
-  local result, err = h.format_list(meta_dir, root)
+  local result, err = h.format_list(scopes(root, meta_dir))
   eq(err, nil)
   local _, commit_count = result:gsub("git/commit%.sh", "")
   eq(commit_count, 1, "a multi-tag tool is listed once")
@@ -313,7 +318,7 @@ case_tmp("format_list_group_by_tag_keeps_sections", function(root, meta_dir)
   write_tool(root, meta_dir, "git/pr.sh", { "git" }, "Open a pull request", "p")
   write_tool(root, meta_dir, "py/json.py", { "python" }, "Pretty-print JSON", "j")
 
-  local result, err = h.format_list(meta_dir, root, nil, nil, "tag")
+  local result, err = h.format_list(scopes(root, meta_dir), nil, nil, "tag")
   eq(err, nil)
   local git_pos = result:find("git %(2%)")
   local commit_pos = result:find("commit %(1%)")
@@ -331,25 +336,25 @@ case_tmp("format_list_query_matches_path_description_and_tags", function(root, m
   write_tool(root, meta_dir, "git/pr.sh", { "git" }, "Open a pull request", "p")
   write_tool(root, meta_dir, "py/json.py", { "python" }, "Pretty-print JSON", "j")
 
-  local by_desc = h.format_list(meta_dir, root, nil, "PRETTY")
+  local by_desc = h.format_list(scopes(root, meta_dir), nil, "PRETTY")
   assert(by_desc:find("py/json%.py") and not by_desc:find("git/commit%.sh"), "description match is case-insensitive")
 
-  local by_path = h.format_list(meta_dir, root, nil, "pr.sh")
+  local by_path = h.format_list(scopes(root, meta_dir), nil, "pr.sh")
   assert(by_path:find("git/pr%.sh") and not by_path:find("py/json%.py"), "path match")
 
-  local by_tag = h.format_list(meta_dir, root, nil, "python")
+  local by_tag = h.format_list(scopes(root, meta_dir), nil, "python")
   assert(by_tag:find("py/json%.py") and not by_tag:find("git/"), "tag match")
 
-  local combined = h.format_list(meta_dir, root, { "git" }, "request")
+  local combined = h.format_list(scopes(root, meta_dir), { "git" }, "request")
   assert(combined:find("git/pr%.sh") and not combined:find("git/commit%.sh"), "tags and query combine")
 
-  eq(h.format_list(meta_dir, root, nil, "nothing"), NO_MATCH_MSG)
+  eq(h.format_list(scopes(root, meta_dir), nil, "nothing"), NO_MATCH_MSG)
 end)
 
 case_tmp("filter_files_combines_tags_and_query", function(root, meta_dir)
   write_tool(root, meta_dir, "a.sh", { "auth" }, "Sign in", "a")
   write_tool(root, meta_dir, "b.sh", { "sessions" }, "List sessions", "b")
-  local files = h.files_with_tags(meta_dir, root)
+  local files = h.files_with_tags(scopes(root, meta_dir))
 
   local by_query = h.filter_files(files, nil, "sign")
   eq(#by_query, 1, "query alone filters")
@@ -364,14 +369,14 @@ end)
 
 case_tmp("format_list_stem_fallback_for_unannotated_tools", function(root, meta_dir)
   write_tool(root, meta_dir, "notes.sh", {}, nil, "#!/bin/sh\n")
-  assert(h.format_list(meta_dir, root):find("%- notes%.sh %(%d+ bytes%) %[notes%]"), "stem tag is shown")
-  local filtered, err = h.format_list(meta_dir, root, { "notes" })
+  assert(h.format_list(scopes(root, meta_dir)):find("%- notes%.sh %(%d+ bytes%) %[notes%]"), "stem tag is shown")
+  local filtered, err = h.format_list(scopes(root, meta_dir), { "notes" })
   eq(err, nil)
   assert(filtered:find("notes%.sh %(%d+ bytes%)"), "stem works as a filter tag too")
 
   write_tool(root, meta_dir, "git/commit.sh", {}, "Empty tags fall back")
   assert(
-    h.format_list(meta_dir, root):find("%- git/commit%.sh %(%d+ bytes%) %[commit%]"),
+    h.format_list(scopes(root, meta_dir)):find("%- git/commit%.sh %(%d+ bytes%) %[commit%]"),
     "empty metadata tags fall back to the stem"
   )
 end)
@@ -381,7 +386,7 @@ case_tmp("format_list_excludes_registrations_whose_file_is_gone", function(root,
   write_tool(root, meta_dir, "gone.sh", { "auth" }, "Gone", "g")
   maki.fs.rm(maki.fs.joinpath(root, "gone.sh"))
 
-  local result = h.format_list(meta_dir, root, { "auth" })
+  local result = h.format_list(scopes(root, meta_dir), { "auth" })
   assert(result:find("a%.sh"), "present tool still listed")
   assert(not result:find("%- gone%.sh %(%d+ bytes%)"), "missing tool dropped from the index")
   assert(result:find("missing from the project"), "the missing registration is reported")
@@ -392,22 +397,22 @@ case_tmp("format_list_filters_by_tag_union", function(root, meta_dir)
   write_tool(root, meta_dir, "b.sh", { "sessions" }, "B", "b")
   write_tool(root, meta_dir, "c.sh", { "storage" }, "C", "c")
 
-  local result, err = h.format_list(meta_dir, root, { "auth", "sessions" })
+  local result, err = h.format_list(scopes(root, meta_dir), { "auth", "sessions" })
   eq(err, nil)
   assert(result:find("a%.sh") and result:find("b%.sh"), "union of requested tags")
   assert(not result:find("c%.sh"), "other tags filtered out")
 
-  eq(h.format_list(meta_dir, root, { "nope" }), NO_MATCH_MSG)
+  eq(h.format_list(scopes(root, meta_dir), { "nope" }), NO_MATCH_MSG)
 end)
 
 case_tmp("format_list_invalid_tags", function(root, meta_dir)
   write_tool(root, meta_dir, "a.sh", { "auth" }, "A", "a")
 
-  local result, err = h.format_list(meta_dir, root, { "!!!", "", "  " })
+  local result, err = h.format_list(scopes(root, meta_dir), { "!!!", "", "  " })
   eq(result, nil)
   assert(err:find("no valid tags") and err:find("!!!", 1, true), "all-invalid errors and names the raw values")
 
-  local partial, perr = h.format_list(meta_dir, root, { "auth", "!!!" })
+  local partial, perr = h.format_list(scopes(root, meta_dir), { "auth", "!!!" })
   eq(perr, nil)
   local wpos = partial:find("warning: ignored invalid tag")
   local bpos = partial:find("a%.sh")
@@ -419,10 +424,10 @@ case_tmp("format_list_prune_advisory_only_unfiltered_over_cap", function(root, m
     write_tool(root, meta_dir, "f" .. i .. ".sh", { "tag" .. i }, "tool " .. i, "x")
   end
   assert(
-    h.format_list(meta_dir, root):find("to stay under " .. h.MAX_TAGS .. " tags"),
+    h.format_list(scopes(root, meta_dir)):find("to stay under " .. h.MAX_TAGS .. " tags"),
     "advisory when over the tag cap"
   )
-  assert(not h.format_list(meta_dir, root, { "tag1" }):find("stay under"), "no advisory on a filtered list")
+  assert(not h.format_list(scopes(root, meta_dir), { "tag1" }):find("stay under"), "no advisory on a filtered list")
 end)
 
 case_tmp("format_list_caps_oversized_output", function(root, meta_dir)
@@ -430,7 +435,7 @@ case_tmp("format_list_caps_oversized_output", function(root, meta_dir)
   for i = 1, 130 do
     write_tool(root, meta_dir, stem .. i .. ".sh", { "tag" .. i }, "tool", "x")
   end
-  local result = h.format_list(meta_dir, root)
+  local result = h.format_list(scopes(root, meta_dir))
   assert(#result <= h.MAX_FILE_BYTES + 200, "list output stays near the cap")
   assert(result:find("truncated at", 1, true), "oversized list is capped")
   assert(result:find(h.CAP_HINT_FILTER, 1, true), "cap hint suggests tag filtering")
@@ -486,13 +491,13 @@ end)
 
 case_tmp("metadata_cache_serves_unchanged_tools", function(root, meta_dir)
   write_tool(root, meta_dir, "a.sh", { "git" }, "Amend", "a")
-  local files = h.files_with_tags(meta_dir, root)
+  local files = h.files_with_tags(scopes(root, meta_dir))
   eq(files[1].tags[1], "git")
 
   with_read_stub(function()
     error("cache miss: unchanged metadata was re-read")
   end, function()
-    local cached = h.files_with_tags(meta_dir, root)
+    local cached = h.files_with_tags(scopes(root, meta_dir))
     eq(cached[1].tags[1], "git")
     eq(cached[1].description, "Amend")
   end)
@@ -500,10 +505,10 @@ end)
 
 case_tmp("metadata_cache_invalidated_when_registration_changes", function(root, meta_dir)
   write_tool(root, meta_dir, "a.sh", { "git" }, "Amend", "a")
-  eq(h.files_with_tags(meta_dir, root)[1].tags[1], "git")
+  eq(h.files_with_tags(scopes(root, meta_dir))[1].tags[1], "git")
 
   h.write_meta(meta_dir, "a.sh", { "storage" }, "A longer description so size differs too")
-  local files = h.files_with_tags(meta_dir, root)
+  local files = h.files_with_tags(scopes(root, meta_dir))
   eq(files[1].tags[1], "storage", "rewrite must evict the cached metadata")
   eq(files[1].description, "A longer description so size differs too")
 end)
@@ -513,12 +518,12 @@ case_tmp("metadata_cache_never_caches_invalid_metadata", function(root, meta_dir
   local meta_path = h.meta_path(meta_dir, "a.sh")
   maki.fs.write(meta_path, ":\n  - :\n  bad")
 
-  local files, warnings = h.files_with_tags(meta_dir, root)
+  local files, warnings = h.files_with_tags(scopes(root, meta_dir))
   eq(#warnings, 1, "invalid metadata is surfaced")
   eq(files[1].tags[1], "a", "stem fallback still lists the tool")
 
   h.write_meta(meta_dir, "a.sh", { "fixed" }, "now valid")
-  local fixed, fwarn = h.files_with_tags(meta_dir, root)
+  local fixed, fwarn = h.files_with_tags(scopes(root, meta_dir))
   eq(fwarn and #fwarn, 0, "a fixed sidecar clears the warning")
   eq(fixed[1].tags[1], "fixed")
 end)
@@ -528,7 +533,7 @@ case_tmp("format_read_union_headers_and_descriptions", function(root, meta_dir)
   write_tool(root, meta_dir, "b.sh", { "sessions" }, "B description", "echo B")
   write_tool(root, meta_dir, "git/c.sh", { "auth", "sessions" }, "C description", "echo C")
 
-  local result, err = h.format_read(meta_dir, root, { "auth" })
+  local result, err = h.format_read(scopes(root, meta_dir), { "auth" })
   eq(err, nil)
   assert(result:find("a%.sh %(%d+ bytes%) %[auth%]"), "header shows size and tags")
   assert(result:find("git/c%.sh %(%d+ bytes%) %[auth, sessions%]"), "match on any tag shows all tags")
@@ -536,10 +541,10 @@ case_tmp("format_read_union_headers_and_descriptions", function(root, meta_dir)
   assert(result:find("echo A") and result:find("echo C"), "sources included")
   assert(not result:find("B description"), "non-matching tool excluded")
 
-  local union = h.format_read(meta_dir, root, { "auth", "sessions" })
+  local union = h.format_read(scopes(root, meta_dir), { "auth", "sessions" })
   assert(union:find("a%.sh") and union:find("b%.sh") and union:find("git/c%.sh"), "tags select the union")
 
-  eq(h.format_read(meta_dir, root, { "nope" }), NO_MATCH_MSG)
+  eq(h.format_read(scopes(root, meta_dir), { "nope" }), NO_MATCH_MSG)
 end)
 
 case_tmp("format_read_normalizes_request_and_stem", function(root, meta_dir)
@@ -547,22 +552,22 @@ case_tmp("format_read_normalizes_request_and_stem", function(root, meta_dir)
   write_tool(root, meta_dir, "notes.sh", {}, nil, "no metadata")
 
   assert(
-    h.format_read(meta_dir, root, { "Auth-Flow", "AUTH FLOW" }):find("a%.sh"),
+    h.format_read(scopes(root, meta_dir), { "Auth-Flow", "AUTH FLOW" }):find("a%.sh"),
     "request tags normalized before matching"
   )
 
-  local result = h.format_read(meta_dir, root, { "notes" })
+  local result = h.format_read(scopes(root, meta_dir), { "notes" })
   assert(result:find("notes%.sh") and result:find("no metadata"), "stem pseudo-tag readable")
 end)
 
 case_tmp("format_read_invalid_tags", function(root, meta_dir)
   write_tool(root, meta_dir, "a.sh", { "auth" }, "Auth", "a")
 
-  local result, err = h.format_read(meta_dir, root, { "!!!", "" })
+  local result, err = h.format_read(scopes(root, meta_dir), { "!!!", "" })
   eq(result, nil)
   assert(err:find("no valid tags") and err:find("!!!", 1, true), "all-invalid errors and names the raw values")
 
-  local partial, perr = h.format_read(meta_dir, root, { "auth", "!!!" })
+  local partial, perr = h.format_read(scopes(root, meta_dir), { "auth", "!!!" })
   eq(perr, nil)
   local wpos = partial:find("warning: ignored invalid tag")
   assert(wpos and wpos < partial:find("a%.sh"), "partial invalid warns before the matches")
@@ -608,7 +613,7 @@ case_tmp("legacy_meta_migrates_when_project_file_exists", function(root, meta_di
   eq(enc_err, nil)
   maki.fs.write(legacy, yaml)
 
-  local files, warnings = h.files_with_tags(meta_dir, root)
+  local files, warnings = h.files_with_tags(scopes(root, meta_dir))
   eq(#warnings, 0)
   eq(#files, 1)
   eq(files[1].name, "git/commit.sh")
@@ -623,7 +628,7 @@ case_tmp("legacy_meta_without_project_file_warns", function(root, meta_dir)
   local yaml = h.encode_meta({ "old" }, "Gone")
   maki.fs.write(legacy, yaml)
 
-  local files, warnings = h.files_with_tags(meta_dir, root)
+  local files, warnings = h.files_with_tags(scopes(root, meta_dir))
   eq(#files, 0)
   eq(#warnings, 1)
   assert(warnings[1]:find("legacy .meta registration", 1, true), "legacy layout named")
@@ -636,7 +641,7 @@ case_tmp("registry_prefers_mirrored_metadata_over_legacy", function(root, meta_d
   maki.fs.mkdir(maki.fs.dirname(legacy), { parents = true })
   maki.fs.write(legacy, h.encode_meta({ "old" }, "Old"))
 
-  local files, warnings = h.files_with_tags(meta_dir, root)
+  local files, warnings = h.files_with_tags(scopes(root, meta_dir))
   eq(#warnings, 0)
   eq(#files, 1)
   eq(files[1].tags[1], "new", "current metadata wins")
@@ -655,12 +660,12 @@ case_tmp("remove_tool_falls_back_to_legacy_metadata", function(root, meta_dir)
 end)
 
 case_tmp("files_with_tags_lists_every_nested_tool_once", function(root, meta_dir)
-  eq(#h.files_with_tags(meta_dir, root), 0, "empty registry lists nothing")
+  eq(#h.files_with_tags(scopes(root, meta_dir)), 0, "empty registry lists nothing")
 
   write_tool(root, meta_dir, "z/b.sh", { "gotchas", "architecture" }, "B", "body")
   write_tool(root, meta_dir, "a.sh", { "architecture" }, "A", "longer body here")
 
-  local files = h.files_with_tags(meta_dir, root)
+  local files = h.files_with_tags(scopes(root, meta_dir))
   eq(#files, 2, "one entry per tool, not per tag")
   eq(files[1].name, "a.sh", "name sorted")
   eq(files[2].name, "z/b.sh")
@@ -674,15 +679,15 @@ case_tmp("command_tool_needs_no_project_file", function(root, meta_dir)
   eq(enc_err, nil)
   maki.fs.write(h.meta_path(meta_dir, "pub"), yaml)
 
-  local files, warnings = h.files_with_tags(meta_dir, root)
+  local files, warnings = h.files_with_tags(scopes(root, meta_dir))
   eq(#warnings, 0)
   eq(#files, 1)
   eq(files[1].body, "cargo build -r\n")
 
-  local listed = h.format_list(meta_dir, root)
+  local listed = h.format_list(scopes(root, meta_dir))
   assert(listed:find("%- pub %(command%) %[build%]: Build and install"), "list marks command tools")
 
-  local read = h.format_read(meta_dir, root, { "build" })
+  local read = h.format_read(scopes(root, meta_dir), { "build" })
   assert(read:find("pub %(command%) %[build%]"), "read header is command-aware")
   assert(read:find("cargo build %-r"), "read returns the body")
 
@@ -750,6 +755,121 @@ case_tmp("remove_tool_unregisters_but_keeps_the_file", function(root, meta_dir)
 
   local _, err = h.remove_tool(meta_dir, "git/commit.sh")
   eq(err, "'git/commit.sh' is not registered")
+end)
+
+case_tmp("files_with_tags_merges_scopes_with_project_precedence", function(root, meta_dir)
+  local groot = maki.fs.joinpath(th.mktmpdir("custom_tools"), "global_root")
+  local gmeta = maki.fs.joinpath(groot, ".registry")
+  maki.fs.mkdir(groot)
+  maki.fs.mkdir(gmeta)
+
+  write_tool(root, meta_dir, "shared.sh", { "project" }, "Project copy", "p")
+  write_tool(groot, gmeta, "shared.sh", { "global" }, "Global copy", "g")
+  write_tool(groot, gmeta, "home.sh", { "global" }, "Global only", "h")
+
+  local both = scopes(root, meta_dir)
+  both[#both + 1] = { root = groot, meta_dir = gmeta, global = true }
+  local files, warnings = h.files_with_tags(both)
+  eq(#warnings, 0)
+  eq(#files, 2, "the shared name collapses to one entry")
+  eq(files[1].name, "home.sh", "name sorted across scopes")
+  eq(files[1].scope.global, true, "the global-only tool carries its scope")
+  eq(files[2].name, "shared.sh")
+  eq(files[2].scope.global, nil, "the project registration shadows the global one")
+  eq(files[2].size, 1, "the winning entry is the project copy")
+  th.rmtree(groot)
+end)
+
+case_tmp("format_list_marks_global_rows", function(root, meta_dir)
+  local groot = maki.fs.joinpath(th.mktmpdir("custom_tools"), "global_root")
+  local gmeta = maki.fs.joinpath(groot, ".registry")
+  maki.fs.mkdir(groot)
+  maki.fs.mkdir(gmeta)
+  write_tool(root, meta_dir, "proj.sh", { "auth" }, "Project tool", "p")
+  maki.fs.write(h.meta_path(gmeta, "pub"), h.encode_meta({ "build" }, "Global command", "cargo build -r\n"))
+
+  local both = scopes(root, meta_dir)
+  both[#both + 1] = { root = groot, meta_dir = gmeta, global = true }
+  local listed = h.format_list(both)
+  assert(listed:find("%- proj%.sh %(%d+ bytes%) %[auth%]"), "project rows are unmarked")
+  assert(listed:find("%- pub %(command, global%) %[build%]"), "global rows are marked")
+  th.rmtree(groot)
+end)
+
+case_tmp("resolve_scope_prefers_project_then_global", function(root, meta_dir)
+  local groot = maki.fs.joinpath(th.mktmpdir("custom_tools"), "global_root")
+  local gmeta = maki.fs.joinpath(groot, ".registry")
+  maki.fs.mkdir(groot)
+  maki.fs.mkdir(gmeta)
+  write_tool(root, meta_dir, "both.sh", {}, "Project copy")
+  write_tool(groot, gmeta, "both.sh", {}, "Global copy")
+  write_tool(groot, gmeta, "home.sh", {}, "Global only")
+
+  local both = scopes(root, meta_dir)
+  local global = { root = groot, meta_dir = gmeta, global = true }
+  both[#both + 1] = global
+  eq(h.resolve_scope(both, "both.sh").global, nil, "project scope wins the collision")
+  eq(h.resolve_scope(both, "home.sh"), global, "global scope answers when project lacks the tool")
+  eq(h.resolve_scope(both, "gone.sh"), nil, "unregistered names resolve nowhere")
+  th.rmtree(groot)
+end)
+
+case_tmp("resolve_scope_falls_back_when_project_file_is_gone", function(root, meta_dir)
+  local groot = maki.fs.joinpath(th.mktmpdir("custom_tools"), "global_root")
+  local gmeta = maki.fs.joinpath(groot, ".registry")
+  maki.fs.mkdir(groot)
+  maki.fs.mkdir(gmeta)
+  write_tool(root, meta_dir, "both.sh", {}, "Project copy")
+  local global = { root = groot, meta_dir = gmeta, global = true }
+  write_tool(groot, gmeta, "both.sh", {}, "Global copy")
+  maki.fs.rm(maki.fs.joinpath(root, "both.sh"))
+
+  local both = scopes(root, meta_dir)
+  both[#both + 1] = global
+  eq(h.resolve_scope(both, "both.sh"), global, "the readable global copy wins")
+  th.rmtree(groot)
+end)
+
+case_tmp("paste_text_uses_absolute_paths_for_file_tools", function(root, meta_dir)
+  write_tool(root, meta_dir, "scripts/push.sh", {}, "Push")
+  local scope = { root = root, meta_dir = meta_dir, global = true }
+  local text, err = h.paste_text({ label = "scripts/push.sh", scope = scope })
+  eq(err, nil)
+  eq(text, "!'" .. maki.fs.joinpath(root, "scripts/push.sh") .. "'")
+  local cmd, cerr = h.paste_text({ body = " git push \n", scope = scope })
+  eq(cerr, nil)
+  eq(cmd, "!git push")
+end)
+
+case_tmp("format_read_spans_scopes", function(root, meta_dir)
+  local groot = maki.fs.joinpath(th.mktmpdir("custom_tools"), "global_root")
+  local gmeta = maki.fs.joinpath(groot, ".registry")
+  maki.fs.mkdir(groot)
+  maki.fs.mkdir(gmeta)
+  write_tool(root, meta_dir, "proj.sh", { "auth" }, "Project tool", "echo project")
+  write_tool(groot, gmeta, "home.sh", { "auth" }, "Global tool", "echo global")
+
+  local both = scopes(root, meta_dir)
+  both[#both + 1] = { root = groot, meta_dir = gmeta, global = true }
+  local read = h.format_read(both, { "auth" })
+  assert(read:find("echo project"), "project source read from the project root")
+  assert(read:find("echo global"), "global source read from the global root")
+  th.rmtree(groot)
+end)
+
+case("validate_input_rejects_non_boolean_global", function()
+  local err = h.validate_input({ command = "write", path = "a.sh", description = "d", global = "yes" })
+  assert(err and err:find("'global' must be a boolean"), "non-boolean global rejected, got: " .. tostring(err))
+  eq(h.validate_input({ command = "write", path = "a.sh", description = "d", global = true }), nil)
+end)
+
+case("detail_parts_flags_global_tools", function()
+  local parts = h.detail_parts(12, "Amend", { "git" }, true)
+  eq(parts[3][1], " · global", "the global marker sits between tags and the size")
+  eq(parts[4][1], " · 12B", "the size still ends the row")
+
+  local unmarked = h.detail_parts(12, nil, {})
+  eq(unmarked[2], nil, "no marker without the flag")
 end)
 
 th.report()

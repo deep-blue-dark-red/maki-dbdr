@@ -94,6 +94,7 @@ use maki_shmem::broadcast::{SessionSnapshot as ShmemSnapshot, SessionState as Sh
 use maki_storage::StateDir;
 use maki_storage::id::MakiId;
 use maki_storage::input_history::InputHistory;
+use maki_storage::session_span::session_span;
 use maki_storage::sessions::set_cwd_thinking;
 
 /// Number of completed turns buffered in memory before a batched append to
@@ -695,12 +696,6 @@ impl App {
         // started with, so a tab that resumes or spawns blank runs on
         // `--yolo` until its own meta is read back here.
         app.apply_stored_permissions(&app.state.session.meta);
-        *maki_config::CURRENT_SESSION_ID
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(app.state.session.id.to_string());
-        *maki_config::CURRENT_SESSION_NAME
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(app.state.session.title.clone());
         app
     }
 
@@ -862,7 +857,9 @@ impl App {
         let value = self.input_box.buffer.value();
         self.command_palette.sync(&value);
         let cwd = self.state.session.cwd.clone();
-        self.tool_palette.sync(&value, &self.storage, &cwd);
+        let home = maki_storage::paths::home();
+        self.tool_palette
+            .sync(&value, &self.storage, &cwd, home.as_deref());
         self.input_writer = self.input_writer.take().merge(writer);
     }
 
@@ -963,6 +960,7 @@ impl App {
                 serde_json::Value::String(self.state.session.id.to_string()),
             );
         }
+        let _session = session_span(&self.state.session.id.to_string()).entered();
         self.lua_event_handle.fire_autocmd(event, data);
     }
 
@@ -2659,9 +2657,6 @@ impl App {
             }
             self.last_turn_at = Some(Instant::now());
             self.update_cache_miss_warning();
-            *maki_config::CURRENT_SESSION_NAME
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(self.state.session.title.clone());
             self.chats[chat_idx].set_pending_turn_usage(tc.usage.format(tc.cost));
             if let Some(tool_id) = &subagent_id {
                 let formatted = tc.usage.format_sum_cost(self.chats[chat_idx].cost);

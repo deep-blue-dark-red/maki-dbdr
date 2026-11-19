@@ -49,6 +49,27 @@ for _, c in ipairs(COMMANDS) do
   VALID_COMMANDS[c] = true
 end
 
+local function shell_quote(s)
+  return "'" .. s:gsub("'", "'\\''") .. "'"
+end
+
+-- The picker pastes a `!` shell command, which runs from the session cwd.
+-- A registered file must be pasted as an absolute path or it misses (worse,
+-- it may run a same-named script in the cwd).
+function M.paste_text(item)
+  if item.body then
+    return "!" .. (item.body:gsub("^%s+", ""):gsub("%s+$", ""))
+  end
+  if not item.scope then
+    return nil, "tool has no scope"
+  end
+  local path, err = M.safe_resolve(item.scope.root, item.label)
+  if not path then
+    return nil, err
+  end
+  return "!" .. shell_quote(path)
+end
+
 function M.safe_resolve(base_dir, relative)
   if not relative or relative == "" then
     return nil, "path is required"
@@ -205,6 +226,9 @@ function M.validate_input(input)
   end
   if input.group_by ~= nil and input.group_by ~= "tool" and input.group_by ~= "tag" then
     return "'group_by' must be 'tool' or 'tag'"
+  end
+  if input.global ~= nil and type(input.global) ~= "boolean" then
+    return "'global' must be a boolean"
   end
   local has_path = input.path ~= nil and input.path ~= ""
   local has_tags = type(input.tags) == "table" and #input.tags > 0
@@ -507,7 +531,8 @@ end
 
 -- Tags and descriptions per registered tool, keyed on the registry file's
 -- mtime/size so unchanged metadata is never re-read. Invalid metadata is
--- never cached.
+-- never cached. Registry paths include the scope dir, so project and global
+-- entries never collide in the cache.
 local meta_cache = {}
 
 local function cached_metadata(meta_dir, name)
@@ -544,9 +569,9 @@ local function has_wanted_tag(tags, want)
   return false
 end
 
-local function matching_entries(meta_dir, root, want)
+local function matching_entries(scopes, want)
   local matches, warnings = {}, {}
-  local files, fwarnings = M.files_with_tags(meta_dir, root)
+  local files, fwarnings = M.files_with_tags(scopes)
   for _, w in ipairs(fwarnings) do
     warnings[#warnings + 1] = w
   end
@@ -561,7 +586,7 @@ local function matching_entries(meta_dir, root, want)
           description = f.description,
         }
       else
-        local content, read_err = maki.fs.read(maki.fs.joinpath(root, f.name))
+        local content, read_err = maki.fs.read(maki.fs.joinpath(f.scope.root, f.name))
         if content then
           matches[#matches + 1] = {
             name = f.name,
@@ -582,21 +607,21 @@ end
 -- Name-sorted, tags in registry order; unreadable metadata lands in warnings
 -- without hiding the tool (the stem tag still identifies it), and a tool whose
 -- file vanished from the project warns and drops out of the index.
-function M.files_with_tags(meta_dir, root)
+local function files_for_scope(scope)
   local files, warnings = {}, {}
-  for _, reg in ipairs(registry_entries(meta_dir)) do
+  for _, reg in ipairs(registry_entries(scope.meta_dir)) do
     local name = reg.name
-    local project_meta = maki.fs.metadata(maki.fs.joinpath(root, name))
+    local project_meta = maki.fs.metadata(maki.fs.joinpath(scope.root, name))
     if reg.legacy and not project_meta then
       warnings[#warnings + 1] = name .. ": " .. LEGACY_MISSING_WARN
     else
       if reg.legacy then
-        local _, migrate_err = M.migrate_legacy(meta_dir, name)
+        local _, migrate_err = M.migrate_legacy(scope.meta_dir, name)
         if migrate_err then
           warnings[#warnings + 1] = name .. ": " .. migrate_err
         end
       end
-      local tags, description, body, warn = cached_metadata(meta_dir, name)
+      local tags, description, body, warn = cached_metadata(scope.meta_dir, name)
       if warn then
         warnings[#warnings + 1] = name .. ": " .. warn
       end
@@ -618,6 +643,42 @@ function M.files_with_tags(meta_dir, root)
   return files, warnings
 end
 
+-- One index across every scope. Earlier scopes win name collisions (the
+-- project shadows a same-named global tool), and survivors carry their
+-- scope so callers can read its root, registry, and `global` flag.
+function M.files_with_tags(scopes)
+  local seen, files, warnings = {}, {}, {}
+  for _, scope in ipairs(scopes) do
+    local scope_files, scope_warnings = files_for_scope(scope)
+    for _, w in ipairs(scope_warnings) do
+      warnings[#warnings + 1] = w
+    end
+    for _, f in ipairs(scope_files) do
+      if not seen[f.name] then
+        seen[f.name] = true
+        f.scope = scope
+        files[#files + 1] = f
+      end
+    end
+  end
+  table.sort(files, function(a, b)
+    return a.name < b.name
+  end)
+  return files, warnings
+end
+
+-- First scope whose registry holds the tool; project precedence comes from
+-- the scopes order. Nil when the name is registered nowhere.
+function M.resolve_scope(scopes, name)
+  for _, scope in ipairs(scopes) do
+    local meta = M.read_meta(scope.meta_dir, name)
+    if meta and (meta.body or maki.fs.metadata(maki.fs.joinpath(scope.root, name))) then
+      return scope
+    end
+  end
+  return nil
+end
+
 -- Groups files under their tags, most-used tag first (name breaks ties).
 function M.group_by_tag(files)
   local by_tag, groups = {}, {}
@@ -629,7 +690,8 @@ function M.group_by_tag(files)
         by_tag[t] = g
         groups[#groups + 1] = g
       end
-      g.files[#g.files + 1] = { name = f.name, size = f.size, description = f.description, body = f.body }
+      g.files[#g.files + 1] =
+        { name = f.name, size = f.size, description = f.description, body = f.body, scope = f.scope }
     end
   end
   table.sort(groups, function(a, b)
@@ -641,8 +703,8 @@ function M.group_by_tag(files)
   return groups
 end
 
-function M.grouped_tags(meta_dir, root)
-  local files, warnings = M.files_with_tags(meta_dir, root)
+function M.grouped_tags(scopes)
+  local files, warnings = M.files_with_tags(scopes)
   return M.group_by_tag(files), warnings
 end
 
@@ -657,7 +719,7 @@ end
 -- A detail is right-aligned, so the size goes last and lands against the border
 -- on every row. The description is elastic, so a narrow row eats it before the
 -- tags or the size.
-function M.detail_parts(size, description, tags)
+function M.detail_parts(size, description, tags, is_global)
   local size_text = M.format_size(size)
   local parts = {}
   if description then
@@ -665,19 +727,29 @@ function M.detail_parts(size, description, tags)
     if tags and #tags > 0 then
       parts[#parts + 1] = { " " .. DETAIL_SEP .. " " .. table.concat(tags, ", "), TAG_STYLE }
     end
+    if is_global then
+      parts[#parts + 1] = { " " .. DETAIL_SEP .. " global", SIZE_STYLE }
+    end
     parts[#parts + 1] = { " " .. DETAIL_SEP .. " " .. size_text, SIZE_STYLE }
     return parts
   end
   if tags and #tags > 0 then
     parts[#parts + 1] = { table.concat(tags, ", "), TAG_STYLE, elastic = true }
+    if is_global then
+      parts[#parts + 1] = { " " .. DETAIL_SEP .. " global", SIZE_STYLE }
+    end
     parts[#parts + 1] = { " " .. DETAIL_SEP .. " " .. size_text, SIZE_STYLE }
     return parts
   end
-  return { { size_text, SIZE_STYLE } }
+  local size_part = { size_text, SIZE_STYLE }
+  if is_global then
+    return { size_part, { " " .. DETAIL_SEP .. " global", SIZE_STYLE } }
+  end
+  return { size_part }
 end
 
-function M.format_tag_line(meta_dir, root, max_tags)
-  local groups, warnings = M.grouped_tags(meta_dir, root)
+function M.format_tag_line(scopes, max_tags)
+  local groups, warnings = M.grouped_tags(scopes)
   if #groups == 0 and #warnings == 0 then
     return nil
   end
@@ -776,8 +848,11 @@ function M.format_read_entry(name, size, content, tags, description)
 end
 
 local function format_list_row(f, bullet, show_tags)
-  local label = f.body and "command" or (f.size .. " bytes")
-  local line = bullet .. f.name .. " (" .. label .. ")"
+  local kind = f.body and "command" or (f.size .. " bytes")
+  if f.scope and f.scope.global then
+    kind = kind .. ", global"
+  end
+  local line = bullet .. f.name .. " (" .. kind .. ")"
   if show_tags and #f.tags > 0 then
     line = line .. " [" .. table.concat(f.tags, ", ") .. "]"
   end
@@ -811,7 +886,7 @@ function M.filter_files(files, want, raw_query)
   return out
 end
 
-function M.format_list(meta_dir, root, raw_tags, query, group_by)
+function M.format_list(scopes, raw_tags, query, group_by)
   local want, warning
   if raw_tags and #raw_tags > 0 then
     local werr
@@ -822,7 +897,7 @@ function M.format_list(meta_dir, root, raw_tags, query, group_by)
   end
   local q = normalize_query(query)
 
-  local files, read_warnings = M.files_with_tags(meta_dir, root)
+  local files, read_warnings = M.files_with_tags(scopes)
   if #files == 0 and not want and not q then
     return join_parts("\n", combine_unreadable(read_warnings), M.NO_TOOLS_MSG)
   end
@@ -861,13 +936,13 @@ function M.format_list(meta_dir, root, raw_tags, query, group_by)
   return join_parts("\n", warning, unreadable, body), nil
 end
 
-function M.format_read(meta_dir, root, raw_tags)
+function M.format_read(scopes, raw_tags)
   local want, warning, err = normalize_to_want(raw_tags)
   if err then
     return nil, err
   end
 
-  local matches, read_warnings = matching_entries(meta_dir, root, want)
+  local matches, read_warnings = matching_entries(scopes, want)
   local parts = {}
   for _, m in ipairs(matches) do
     parts[#parts + 1] = M.format_read_entry(m.name, m.size, m.content, m.tags, m.description)

@@ -15,6 +15,7 @@ use tracing::{debug, warn};
 
 use maki_storage::StateDir;
 use maki_storage::auth::{OAuthTokens, load_tokens, lock_tokens, save_tokens};
+use maki_storage::session_span::current_session;
 use maki_storage::sessions::wire_logs_dir;
 
 use crate::AgentError;
@@ -477,16 +478,13 @@ pub(crate) fn http_client(timeouts: Timeouts) -> Result<isahc::HttpClient, Agent
         })
 }
 
-/// Path of the current session's `.mlog` file, keyed by the stable session id so
-/// every turn of a session lands in one file. `None` if logs are unavailable or
-/// there's no active session. The wire-logs dir is resolved once per process.
+/// Path of the calling session's `.mlog` file, keyed by the stable session id
+/// so every turn of a session lands in one file. `None` if logs are
+/// unavailable or the request runs outside a session span. The wire-logs dir
+/// is resolved once per process.
 fn api_log_path() -> Option<std::path::PathBuf> {
     static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
-    let session_id = maki_config::CURRENT_SESSION_ID
-        .lock()
-        .ok()?
-        .clone()
-        .filter(|id| !id.is_empty())?;
+    let session_id = current_session()?;
     let dir = DIR
         .get_or_init(|| {
             let dir = wire_logs_dir(&StateDir::resolve().ok()?);

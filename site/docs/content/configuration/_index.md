@@ -166,8 +166,8 @@ How many lines of output to show per tool in the UI. All values are `usize` with
 
 | Field | Type | Default | Min | Description |
 |-------|------|---------|-----|-------------|
-| `max_log_bytes_mb` | u64 | `200` | 1 | Max total log size (MB) |
-| `max_log_files` | u32 | `10` | 1 | Max number of log files to keep |
+| `max_log_bytes_mb` | u64 | `200` | 1 | Size (MB) at which a log file rotates |
+| `max_log_files` | u32 | `10` | 1 | Log files kept per session; all sessions share size times this |
 | `input_history_size` | usize | `100` | 10 | Number of input history entries to retain |
 
 ### `net`
@@ -429,6 +429,8 @@ The `memory` tool and `/memory` command store small Markdown notes under the sta
 The `custom_tools` tool and `/custom_tools` command keep an index of executable helper scripts, scoped per project. The scripts themselves (bash, python, or any language) live wherever you build them in the project tree; only the index — paths, tags, descriptions — is stored under the state directory:
 
 `…/state/maki/projects/<project-id>/custom_tools/`
+
+Tools can also be global: pass `global=true` on `write` to register under `~/.agents/custom_tools/` (scripts in that folder, the index in its `.registry/` subdirectory), so every project sees the tool. `list`/`read`/`info` cover both scopes, and a project registration shadows a same-named global one.
 
 Register a tool only when it saves tokens and will be reused in this or later sessions. Each one must run on the host from bash, support `--help`, and document its arguments; any language works. The picker can open, edit, or unregister tools; deleting a registration never deletes the file.
 

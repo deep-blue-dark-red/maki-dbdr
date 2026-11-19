@@ -7,6 +7,7 @@ use std::future::Future;
 use std::panic::AssertUnwindSafe;
 
 use futures_lite::FutureExt;
+use tracing::Instrument;
 
 pub(crate) struct TaskSet<T> {
     tasks: Vec<smol::Task<Result<T, String>>>,
@@ -21,12 +22,15 @@ impl<T: Send + 'static> TaskSet<T> {
     where
         F: Future<Output = T> + Send + 'static,
     {
-        self.tasks.push(smol::spawn(async move {
-            AssertUnwindSafe(future)
-                .catch_unwind()
-                .await
-                .map_err(panic_to_string)
-        }));
+        self.tasks.push(smol::spawn(
+            async move {
+                AssertUnwindSafe(future)
+                    .catch_unwind()
+                    .await
+                    .map_err(panic_to_string)
+            }
+            .in_current_span(),
+        ));
     }
 
     pub async fn join_all(self) -> Vec<Result<T, String>> {

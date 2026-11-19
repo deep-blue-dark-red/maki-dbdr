@@ -21,6 +21,13 @@ Create a workflow "issue_triage" that takes {"text": "..."} and returns
 Scaffold it, write the script, and test it until green.
 ```
 
+The best time to create one is right after the agent did the task by hand. `action="capture"` writes that session's tool calls, with their arguments and results, to `docs/trace.md` in the workflow folder. The agent then writes the script from the trace rather than from memory:
+
+```
+That worked. Scaffold a workflow "release_notes" for it, capture this
+session, and write the script from the trace.
+```
+
 Scaffold lays out one folder under `~/.maki/workflows/<name>/`:
 
 ```
@@ -29,7 +36,7 @@ README.md         what it does, how to call, a metrics block maki keeps fresh
 scripts/
   workflow.py     the entrypoint the harness runs
 tests/
-  cases/*.json    eval cases: an input, and optionally the expected output
+  cases/*.json    eval cases: an input, and optionally an expected output or a check
 logs/
   runs.ndjson     one JSON line per run, ever
   <runid>.log     full stdout of that run
@@ -57,17 +64,39 @@ return {"label": json.loads(r)["label"], "confidence": 0.9}
 }
 ```
 
-`expect` is a subset. Extra keys in the output are fine, so an output shaped by a model stays testable where it is deterministic. The report names the failing case and the error, the agent fixes the script, you ask for `test` again. Passing every case with zero subtask calls flips the manifest to `agentless`. A changed script that passes earns a version bump, so `runs.ndjson` always says which version produced which outcome.
+`expect` is a subset. Extra keys in the output are fine, so an output shaped by a model stays testable where it is deterministic.
+
+Some outputs have no fixed value to pin, like a summary. Give the case a `check`: Python that sees `INPUT` and `OUTPUT` and returns `True` when the output is acceptable. It runs in the sandbox with no tools and no files.
+
+```json
+{
+  "name": "short-summary",
+  "input": { "text": "..." },
+  "check": "return len(OUTPUT['summary']) < 200 and OUTPUT['label'] in ['bug', 'question', 'feature']"
+}
+```
+
+A model in the loop can pass a case once and fail it the next time. `repeat` runs each case several times and passes it only when every repeat does:
+
+```
+workflow test, name "issue_triage", repeat 5
+```
+
+When a run goes wrong in real use, `action="case"` with the run id copies its input into `tests/cases/`. A run that ended well also pins its output as `expect`. The failure is then a case the next script version has to pass.
+
+The report names the failing case and the error, the agent fixes the script, you ask for `test` again. Passing every case with zero subtask calls flips the manifest to `agentless`. A changed script that passes earns a version bump, so `runs.ndjson` always says which version produced which outcome.
 
 ## Run it
 
-Three ways:
+Four ways:
 
-- Ask the agent, or run the tool yourself: `workflow run` with `name` and `input`.
+- Ask the agent, or run the tool yourself: `workflow run` with `name` and `input`. The system prompt lists the registered workflows by name, so the agent knows they exist before it repeats the steps by hand.
+- From a `code_execution` script: `await workflow(action="run", name=..., input=...)`. A workflow script cannot run other workflows.
+- From the shell, with no model and no tokens: [`maki workflow run`](/docs/cli/#maki-workflow).
 - The `/workflows` screen: browse the registry with versions, success rates, and last-run age. `Enter` inspects, `Ctrl+R` hands a run request to the chat, `Ctrl+N` starts a create conversation, `Ctrl+E` opens the folder in your editor. Runs always go through the agent and its permission prompts, nothing executes behind your back.
 - Schedule it with the `cronjob` tool: `maki -p` headless runs can call `workflow run` like any session would.
 
-Every run appends to `logs/runs.ndjson` with status, duration, subtask call count, and the input and output. The README's metrics block tracks the recent success rate, and maki rewrites only that block.
+Every run appends to `logs/runs.ndjson` with status, duration, subtask call count, what those subtasks cost, and the input and output. Set `model` at scaffold time to choose the default model for the workflow's subtask calls. The record also names the session the run happened in and the `description` of each subtask call. The session log lists each subagent by that description, in call order, so the agent retraining a workflow can open the transcripts and read why a run went wrong. The README's metrics block tracks the recent success rate and the subagent cost per run, and maki rewrites only that block.
 
 ## Retiring the agent
 

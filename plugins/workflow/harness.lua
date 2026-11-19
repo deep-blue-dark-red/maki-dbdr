@@ -18,6 +18,14 @@ local NO_OUTPUT = "(no output)"
 local CANCELLED_ERR = "cancelled"
 local TIME_LIMIT_SUBSTR = "time limit exceeded"
 local SUBTASK_TOOL = "subtask"
+local SUBTASK_SEPARATOR = " | "
+local SELF_TOOL = "workflow"
+local CHECK_TIMEOUT_SECS = 10
+local CHECK_MAX_MEMORY_MB = 64
+local CHECK_PREAMBLE_FMT = "import re\nimport json\nINPUT = json.loads(%s)\nOUTPUT = json.loads(%s)\n"
+local CHECK_PASSED = "true"
+local CHECK_RETURNED_FMT = "check returned %s, not True"
+local CHECK_RAISED_PREFIX = "check raised: "
 local OUTSIDE_DIR_ERR = "path is outside the workflow folder: "
 local INVALID_SCHEMA_ERR = "manifest output_schema does not compile: "
 local NO_RETURN_ERR = "script returned no value"
@@ -88,28 +96,68 @@ end
 -- The workflow audience is the grant that makes a registered workflow more
 -- than a plain sandbox: subtask (and anything else reserved for workflow
 -- mode) is callable. Every call still passes the normal permission pipeline.
-local function sandbox_tools(ctx, audience, timeout)
+-- The workflow tool itself is left out: a run holds a concurrency permit, so
+-- a script that ran workflows of its own could wait on permits forever.
+-- `spend` collects what the subtasks did: names in call order, and the last
+-- usage line of each call.
+local function sandbox_tools(ctx, audience, timeout, model, spend)
   local callable, err = maki.agent.callable_tools(ctx)
   if err then
     return nil, err
   end
-  local out = { tools = {}, subtask_calls = 0 }
+  local out = {}
   for _, t in ipairs(sandbox.interpreter_tools(callable, audience, true)) do
     local bind = t.alias or t.name
-    if bind:match(sandbox.PY_IDENTIFIER) then
+    if t.name ~= SELF_TOOL and bind:match(sandbox.PY_IDENTIFIER) then
       local name = t.name
-      out.tools[bind] = function(tool_input)
-        if name == SUBTASK_TOOL then
-          out.subtask_calls = out.subtask_calls + 1
-        end
+      out[bind] = function(tool_input)
         -- The script clock stops while a tool call is awaited, so an explicit
         -- longer timeout on the call has to win over the run budget.
         local explicit = type(tool_input) == "table" and tonumber(tool_input.timeout) or nil
-        return maki.agent.call_tool(ctx, name, tool_input, { timeout = math.max(timeout, explicit or 0) })
+        local opts = { timeout = math.max(timeout, explicit or 0) }
+        if name == SUBTASK_TOOL then
+          local call = #spend.names + 1
+          local described = type(tool_input) == "table" and tool_input.description
+          spend.names[call] = type(described) == "string" and described or lib.UNNAMED_SUBTASK
+          opts.on_usage = function(usage)
+            spend.usage[call] = usage
+          end
+          -- The manifest's model is the default for the workflow's subagents;
+          -- a call that names its own model or tier keeps it.
+          if model and type(tool_input) == "table" and not tool_input.model and not tool_input.model_tier then
+            tool_input.model = model
+          end
+        end
+        return maki.agent.call_tool(ctx, name, tool_input, opts)
       end
     end
   end
   return out
+end
+
+-- A case's `check` is python that sees INPUT and OUTPUT and returns True, for
+-- outputs a model shaped and `expect` cannot pin: a length bound, a member of
+-- a set, a relation between fields. It gets no tools and no files. Returns
+-- nil when the check passes, else why it did not.
+function M.run_check(check, input, output)
+  local result, err = maki.interpreter.run(check, {
+    timeout = CHECK_TIMEOUT_SECS,
+    max_memory_mb = CHECK_MAX_MEMORY_MB,
+    on_output = function() end,
+    preamble = string.format(
+      CHECK_PREAMBLE_FMT,
+      maki.json.encode(maki.json.encode(input or {})),
+      maki.json.encode(maki.json.encode(output))
+    ),
+    tools = {},
+  })
+  if err then
+    return CHECK_RAISED_PREFIX .. err
+  end
+  if result.output ~= CHECK_PASSED then
+    return string.format(CHECK_RETURNED_FMT, tostring(result.output))
+  end
+  return nil
 end
 
 local function bounded_errors(errors)
@@ -187,6 +235,7 @@ function M.run(o)
     output = nil,
     error = nil,
     subtask_calls = 0,
+    session = ctx:session_id(),
     eval = o.eval == true,
     script_hash = lib.djb2(o.source),
   })
@@ -196,11 +245,17 @@ function M.run(o)
   -- nothing rather than rewrite its ok line into runs.ndjson.
   local cut_reply
   local recorded = false
+  local spend = { names = {}, usage = {} }
+  local function book_spend()
+    lib.book_subtasks(record, spend.names)
+    record.cost = lib.sum_costs(spend.usage)
+  end
   local function on_record(encoded, stdout)
     if recorded then
       return
     end
     recorded = true
+    book_spend()
     o.on_record(record, encoded, stdout)
   end
   maki.async.on_cancel(function(reason)
@@ -214,7 +269,7 @@ function M.run(o)
     ctx:finish(cut_reply)
   end)
 
-  local tools, terr = sandbox_tools(ctx, ctx:audience(), o.timeout)
+  local tools, terr = sandbox_tools(ctx, ctx:audience(), o.timeout, mf.model, spend)
   if terr then
     record.error = terr
     return { record = record, stdout = "", is_error = true, llm_output = terr }
@@ -225,11 +280,11 @@ function M.run(o)
     max_memory_mb = mf.max_memory_mb,
     preamble = input_preamble(o.input),
     on_output = show,
-    tools = tools.tools,
+    tools = tools,
     files = sandbox_files(o.dir),
   })
   record.duration_ms = now_ms() - started_ms
-  record.subtask_calls = tools.subtask_calls
+  book_spend()
 
   if cut_reply then
     return { record = record, stdout = stdout_text(), cut = cut_reply }
@@ -309,6 +364,15 @@ function M.recorder(dir)
     end
     if record.error then
       log[#log + 1] = "error: " .. tostring(record.error)
+    end
+    if record.session then
+      log[#log + 1] = "session: " .. record.session
+    end
+    if record.subtasks then
+      log[#log + 1] = "subtasks: " .. table.concat(record.subtasks, SUBTASK_SEPARATOR)
+    end
+    if record.cost then
+      log[#log + 1] = string.format("cost: $%.3f", record.cost)
     end
     log[#log + 1] = "status: " .. record.status .. " (" .. record.duration_ms .. "ms)"
     local _, werr = maki.fs.append(maki.fs.joinpath(dir, "logs", record.id .. ".log"), table.concat(log, "\n") .. "\n")

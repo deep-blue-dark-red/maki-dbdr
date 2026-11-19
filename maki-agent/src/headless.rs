@@ -10,9 +10,10 @@ use maki_providers::model::Model;
 use maki_providers::provider::{self, Provider};
 use maki_storage::StateDir;
 use maki_storage::id::SessionRef;
+use maki_storage::session_span::session_span;
 use maki_storage::sessions::SessionClaim;
 use serde_json::Value;
-use tracing::error;
+use tracing::{Instrument, Span, error};
 
 use crate::agent;
 use crate::cancel::{CancelMap, CancelToken};
@@ -128,19 +129,6 @@ fn advertised_tool_names(tools: &Value, mcp: Option<&McpSession>) -> Vec<String>
     extract_tool_names(&probe)
 }
 
-/// Publish the session before the first request: wire logs key their file on
-/// it. A resumed session keeps its stored title; a fresh one uses the caller's
-/// fallback, since the title model has not run yet.
-fn publish_session(resumed: &Resumed, fallback_name: &str) {
-    let name = resumed
-        .session
-        .as_ref()
-        .map(|s| s.title.as_str())
-        .filter(|t| !t.is_empty())
-        .unwrap_or(fallback_name);
-    maki_config::set_current_session(&resumed.id.to_string(), name);
-}
-
 pub fn spawn(params: HeadlessParams) -> (HeadlessHandle, SessionEvents) {
     let working_dir = params.initial_wd.to_string_lossy().into_owned();
     let mode = AgentMode::Build;
@@ -174,83 +162,84 @@ pub fn spawn(params: HeadlessParams) -> (HeadlessHandle, SessionEvents) {
     let event_tx = guard.sender(0);
 
     let session_ref = params.resumed.id.clone();
-    publish_session(
-        &params.resumed,
-        params.prompt.lines().next().unwrap_or("maki"),
-    );
     let mailbox = SessionMailbox::register(session_ref.id());
     let run_session_ref = session_ref.clone();
     let defaults = params.defaults;
     let working_dir_path = params.initial_wd.clone();
     let task_working_dir = working_dir.clone();
-    let task = smol::spawn(run_session(guard, params.mcp_handle.clone(), async move {
-        let mut model = params.model;
-        let Some(provider) = connect(&mut model, params.timeouts, &event_tx).await else {
-            return;
-        };
-        let mut track = SessionTrack::open(
-            params.resumed,
-            params.claim,
-            params.storage,
-            &task_working_dir,
-        );
+    let task = smol::spawn(run_session(
+        session_span(session_ref.as_str()),
+        guard,
+        params.mcp_handle.clone(),
+        async move {
+            let mut model = params.model;
+            let Some(provider) = connect(&mut model, params.timeouts, &event_tx).await else {
+                return;
+            };
+            let mut track = SessionTrack::open(
+                params.resumed,
+                params.claim,
+                params.storage,
+                &task_working_dir,
+            );
 
-        let error_tx = event_tx.clone();
-        // Outlives `agent`, so dropping it writes the transcript once the agent
-        // that produced it is gone, without this body saying so.
-        let mut turn = track.turn(model.spec());
-        // The turn's own map, so every session it opened can be ended with it
-        // below: there is no pane out here to steer one, and a session that
-        // outlived the prompt would keep the run streaming after its `Done`.
-        let subagent_cancels = Arc::new(CancelMap::new());
-        let mut agent = Agent::new(
-            AgentParams {
-                provider,
-                model: model.clone(),
-                config: params.config,
-                tool_output_lines: ToolOutputLines::default(),
-                permissions: Arc::new(PermissionManager::new(
-                    params.permissions_config,
-                    working_dir_path,
-                    params.project_config,
-                    params.plugin_rules,
-                )),
-                session_id: Some(run_session_ref),
-                task_id: None,
-                mailbox: Some(mailbox),
-                timeouts: params.timeouts,
-                file_access: FileAccess::fresh(),
-                prompt_slots: Arc::new(params.prompt_slots),
-                subagent_cancels: Arc::clone(&subagent_cancels),
-                ledger: Arc::new(RunLedger::default()),
-                registry: Arc::clone(ToolRegistry::global_arc()),
-                audience: ToolAudience::MAIN,
-                model_policy: Arc::clone(&params.model_policy),
-            },
-            turn.run_params(system, event_tx, tools),
-        )
-        .with_loaded_instructions(instructions.loaded)
-        .with_mcp(mcp);
+            let error_tx = event_tx.clone();
+            // Outlives `agent`, so dropping it writes the transcript once the agent
+            // that produced it is gone, without this body saying so.
+            let mut turn = track.turn(model.spec());
+            // The turn's own map, so every session it opened can be ended with it
+            // below: there is no pane out here to steer one, and a session that
+            // outlived the prompt would keep the run streaming after its `Done`.
+            let subagent_cancels = Arc::new(CancelMap::new());
+            let mut agent = Agent::new(
+                AgentParams {
+                    provider,
+                    model: model.clone(),
+                    config: params.config,
+                    tool_output_lines: ToolOutputLines::default(),
+                    permissions: Arc::new(PermissionManager::new(
+                        params.permissions_config,
+                        working_dir_path,
+                        params.project_config,
+                        params.plugin_rules,
+                    )),
+                    session_id: Some(run_session_ref),
+                    task_id: None,
+                    mailbox: Some(mailbox),
+                    timeouts: params.timeouts,
+                    file_access: FileAccess::fresh(),
+                    prompt_slots: Arc::new(params.prompt_slots),
+                    subagent_cancels: Arc::clone(&subagent_cancels),
+                    ledger: Arc::new(RunLedger::default()),
+                    registry: Arc::clone(ToolRegistry::global_arc()),
+                    audience: ToolAudience::MAIN,
+                    model_policy: Arc::clone(&params.model_policy),
+                },
+                turn.run_params(system, event_tx, tools),
+            )
+            .with_loaded_instructions(instructions.loaded)
+            .with_mcp(mcp);
 
-        let result = agent
-            .run(AgentInput::from_defaults(
-                params.prompt,
-                mode,
-                params.images,
-                defaults,
-                InputSource::Headless,
-            ))
-            .await;
-        drop(agent);
-        subagent_cancels.release_all();
+            let result = agent
+                .run(AgentInput::from_defaults(
+                    params.prompt,
+                    mode,
+                    params.images,
+                    defaults,
+                    InputSource::Headless,
+                ))
+                .await;
+            drop(agent);
+            subagent_cancels.release_all();
 
-        if let Err(e) = result {
-            error!(error = %e, "agent error");
-            let _ = error_tx.send(AgentEvent::Error {
-                message: e.user_message(),
-            });
-        }
-    }));
+            if let Err(e) = result {
+                error!(error = %e, "agent error");
+                let _ = error_tx.send(AgentEvent::Error {
+                    message: e.user_message(),
+                });
+            }
+        },
+    ));
     (
         HeadlessHandle {
             tool_names,
@@ -328,7 +317,6 @@ pub fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle, Sessi
     let (model_tx, model_rx) = flume::unbounded::<Model>();
 
     let session_ref = params.resumed.id.clone();
-    publish_session(&params.resumed, "maki");
     let mailbox = SessionMailbox::register(session_ref.id());
 
     let working_dir = params.initial_wd.to_string_lossy().into_owned();
@@ -346,128 +334,133 @@ pub fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle, Sessi
 
     let session_ref_clone = session_ref.clone();
     let task_permissions = Arc::clone(&permissions);
-    let task = smol::spawn(run_session(guard, params.mcp_handle.clone(), async move {
-        let mut model = params.model;
-        let Some(mut provider) = connect(&mut model, params.timeouts, &base_tx).await else {
-            return;
-        };
-        let mut track =
-            SessionTrack::open(params.resumed, params.claim, params.storage, &working_dir);
-        let mut run_id: u64 = 0;
+    let task = smol::spawn(run_session(
+        session_span(session_ref.as_str()),
+        guard,
+        params.mcp_handle.clone(),
+        async move {
+            let mut model = params.model;
+            let Some(mut provider) = connect(&mut model, params.timeouts, &base_tx).await else {
+                return;
+            };
+            let mut track =
+                SessionTrack::open(params.resumed, params.claim, params.storage, &working_dir);
+            let mut run_id: u64 = 0;
 
-        while let Ok(input) = input_rx.recv_async().await {
-            let (trigger, cancel) = CancelToken::new();
-            let cancel_task = smol::spawn({
-                let cancel_rx = cancel_rx.clone();
-                async move {
-                    if cancel_rx.recv_async().await.is_ok() {
-                        trigger.cancel();
+            while let Ok(input) = input_rx.recv_async().await {
+                let (trigger, cancel) = CancelToken::new();
+                let cancel_task = smol::spawn({
+                    let cancel_rx = cancel_rx.clone();
+                    async move {
+                        if cancel_rx.recv_async().await.is_ok() {
+                            trigger.cancel();
+                        }
                     }
-                }
-            });
-
-            // MCP connects in the background, so a prompt that beats it waits
-            // here instead of shipping a turn without the MCP tools. The wait
-            // is racing cancel: a slow server must not pin the whole session.
-            if let Some(mcp) = &mcp {
-                let _ = cancel.race(mcp.ready()).await;
-            }
-
-            let event_tx = base_tx.with_run_id(run_id);
-            let error_tx = event_tx.clone();
-
-            if let Some(mut new_model) = model_rx
-                .try_iter()
-                .last()
-                .filter(|candidate| params.model_policy.allows(&candidate.spec()))
-                && new_model.spec() != model.spec()
-            {
-                let Some(switched) = connect(&mut new_model, params.timeouts, &error_tx).await
-                else {
-                    run_id += 1;
-                    continue;
-                };
-                provider = switched;
-                tools = RequestTools::build(
-                    ToolRegistry::global(),
-                    &vars,
-                    &new_model,
-                    &params.config,
-                    &params.excluded_tools,
-                    params.defaults.workflow,
-                    mcp.is_some(),
-                );
-                model = new_model;
-            }
-
-            let mut system = params.system_prompt_override.clone().unwrap_or_else(|| {
-                agent::build_system_prompt(
-                    &vars,
-                    &input.mode,
-                    &instructions.text,
-                    &params.prompt_slots,
-                    &model,
-                )
-            });
-            if let Some(append) = &params.append_system_prompt {
-                system.push('\n');
-                system.push_str(append);
-            }
-
-            while answer_rx.lock().await.try_recv().is_ok() {}
-
-            // Outlives `agent`, so this turn is on disk before the next prompt
-            // is read, without the loop body remembering to write it.
-            let mut turn = track.turn(model.spec());
-            // The turn's own map, so every session it opened can be ended with
-            // it below. A session outliving the turn would outlive the only
-            // thing that could ever reach it: there is no pane out here.
-            let subagent_cancels = Arc::new(CancelMap::new());
-            let mut agent = Agent::new(
-                AgentParams {
-                    provider: Arc::clone(&provider),
-                    model: model.clone(),
-                    config: params.config.clone(),
-                    tool_output_lines: ToolOutputLines::default(),
-                    permissions: Arc::clone(&task_permissions),
-                    session_id: Some(session_ref_clone.clone()),
-                    task_id: None,
-                    mailbox: Some(mailbox.clone()),
-                    timeouts: params.timeouts,
-                    file_access: Arc::clone(&file_access),
-                    prompt_slots: Arc::clone(&params.prompt_slots),
-                    subagent_cancels: Arc::clone(&subagent_cancels),
-                    ledger: Arc::new(RunLedger::default()),
-                    registry: Arc::clone(ToolRegistry::global_arc()),
-                    audience: ToolAudience::MAIN,
-                    model_policy: Arc::clone(&params.model_policy),
-                },
-                turn.run_params(system, event_tx, tools.clone()),
-            )
-            .with_loaded_instructions(instructions.loaded.clone())
-            .with_user_response_rx(Arc::clone(&answer_rx))
-            .with_cancel(cancel)
-            .with_local_tools(Arc::clone(&params.local_tools))
-            .with_mcp(mcp.clone());
-
-            let result = agent.run(input).await;
-            drop(agent);
-            cancel_task.cancel().await;
-            // Every session, the ones handed off to `listen` included: nothing
-            // out here can steer them, so keeping one alive would only strand
-            // a run no user can stop.
-            subagent_cancels.release_all();
-
-            if let Err(ref e) = result {
-                error!(error = %e, "agent error");
-                let _ = error_tx.send(AgentEvent::Error {
-                    message: e.user_message(),
                 });
-            }
 
-            run_id += 1;
-        }
-    }));
+                // MCP connects in the background, so a prompt that beats it waits
+                // here instead of shipping a turn without the MCP tools. The wait
+                // is racing cancel: a slow server must not pin the whole session.
+                if let Some(mcp) = &mcp {
+                    let _ = cancel.race(mcp.ready()).await;
+                }
+
+                let event_tx = base_tx.with_run_id(run_id);
+                let error_tx = event_tx.clone();
+
+                if let Some(mut new_model) = model_rx
+                    .try_iter()
+                    .last()
+                    .filter(|candidate| params.model_policy.allows(&candidate.spec()))
+                    && new_model.spec() != model.spec()
+                {
+                    let Some(switched) = connect(&mut new_model, params.timeouts, &error_tx).await
+                    else {
+                        run_id += 1;
+                        continue;
+                    };
+                    provider = switched;
+                    tools = RequestTools::build(
+                        ToolRegistry::global(),
+                        &vars,
+                        &new_model,
+                        &params.config,
+                        &params.excluded_tools,
+                        params.defaults.workflow,
+                        mcp.is_some(),
+                    );
+                    model = new_model;
+                }
+
+                let mut system = params.system_prompt_override.clone().unwrap_or_else(|| {
+                    agent::build_system_prompt(
+                        &vars,
+                        &input.mode,
+                        &instructions.text,
+                        &params.prompt_slots,
+                        &model,
+                    )
+                });
+                if let Some(append) = &params.append_system_prompt {
+                    system.push('\n');
+                    system.push_str(append);
+                }
+
+                while answer_rx.lock().await.try_recv().is_ok() {}
+
+                // Outlives `agent`, so this turn is on disk before the next prompt
+                // is read, without the loop body remembering to write it.
+                let mut turn = track.turn(model.spec());
+                // The turn's own map, so every session it opened can be ended with
+                // it below. A session outliving the turn would outlive the only
+                // thing that could ever reach it: there is no pane out here.
+                let subagent_cancels = Arc::new(CancelMap::new());
+                let mut agent = Agent::new(
+                    AgentParams {
+                        provider: Arc::clone(&provider),
+                        model: model.clone(),
+                        config: params.config.clone(),
+                        tool_output_lines: ToolOutputLines::default(),
+                        permissions: Arc::clone(&task_permissions),
+                        session_id: Some(session_ref_clone.clone()),
+                        task_id: None,
+                        mailbox: Some(mailbox.clone()),
+                        timeouts: params.timeouts,
+                        file_access: Arc::clone(&file_access),
+                        prompt_slots: Arc::clone(&params.prompt_slots),
+                        subagent_cancels: Arc::clone(&subagent_cancels),
+                        ledger: Arc::new(RunLedger::default()),
+                        registry: Arc::clone(ToolRegistry::global_arc()),
+                        audience: ToolAudience::MAIN,
+                        model_policy: Arc::clone(&params.model_policy),
+                    },
+                    turn.run_params(system, event_tx, tools.clone()),
+                )
+                .with_loaded_instructions(instructions.loaded.clone())
+                .with_user_response_rx(Arc::clone(&answer_rx))
+                .with_cancel(cancel)
+                .with_local_tools(Arc::clone(&params.local_tools))
+                .with_mcp(mcp.clone());
+
+                let result = agent.run(input).await;
+                drop(agent);
+                cancel_task.cancel().await;
+                // Every session, the ones handed off to `listen` included: nothing
+                // out here can steer them, so keeping one alive would only strand
+                // a run no user can stop.
+                subagent_cancels.release_all();
+
+                if let Err(ref e) = result {
+                    error!(error = %e, "agent error");
+                    let _ = error_tx.send(AgentEvent::Error {
+                        message: e.user_message(),
+                    });
+                }
+
+                run_id += 1;
+            }
+        },
+    ));
 
     (
         InteractiveHandle {
@@ -497,16 +490,22 @@ pub async fn await_shutdown(task: smol::Task<()>) {
 /// Runs a session body, ends its event stream, then tears MCP down. The stream
 /// ends with the run and not with teardown: a wedged shutdown must not keep a
 /// consumer waiting for events that can no longer come.
-async fn run_session(
+/// Runs inside the session's span, so its logs and wire logs land in its own
+/// files however many sessions this process hosts.
+fn run_session(
+    session: Span,
     guard: EventStreamGuard,
     mcp_handle: Option<McpHandle>,
     body: impl Future<Output = ()>,
-) {
-    body.await;
-    drop(guard);
-    if let Some(handle) = mcp_handle {
-        handle.shutdown().await;
+) -> impl Future<Output = ()> {
+    async move {
+        body.await;
+        drop(guard);
+        if let Some(handle) = mcp_handle {
+            handle.shutdown().await;
+        }
     }
+    .instrument(session)
 }
 
 fn extract_tool_names(tools: &Value) -> Vec<String> {
@@ -577,6 +576,7 @@ mod tests {
         let (cmd_tx, cmd_rx) = flume::unbounded();
         smol::block_on(async {
             let mut session = pin!(run_session(
+                Span::none(),
                 guard,
                 Some(McpHandle::for_test(cmd_tx)),
                 async move {

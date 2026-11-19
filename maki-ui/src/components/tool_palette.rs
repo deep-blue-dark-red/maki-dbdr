@@ -36,6 +36,14 @@ const DETAIL_MAX_CHARS: usize = 80;
 const CUSTOM_MAX_DEPTH: usize = 32;
 const CUSTOM_DIR: &str = "custom_tools";
 const CUSTOM_META_SUFFIX: &str = ".yaml";
+const GLOBAL_TOOLS_PARTS: [&str; 2] = [".agents", "custom_tools"];
+const GLOBAL_REGISTRY_DIR: &str = ".registry";
+
+type WatchSignature = (PathBuf, Vec<(PathBuf, Option<SystemTime>)>);
+
+fn global_tools_root(home: Option<&Path>) -> Option<PathBuf> {
+    home.map(|home| home.join(GLOBAL_TOOLS_PARTS[0]).join(GLOBAL_TOOLS_PARTS[1]))
+}
 
 pub enum ToolAction {
     Consumed,
@@ -97,8 +105,7 @@ pub struct ToolPalette {
     phase: Phase,
     registry_items: Vec<ToolItem>,
     custom_items: Vec<ToolItem>,
-    custom_dir: Option<PathBuf>,
-    custom_mtime: Option<SystemTime>,
+    custom_watches: Vec<WatchSignature>,
     nucleo: Nucleo<ToolItem>,
     matcher: Matcher,
 }
@@ -115,8 +122,7 @@ impl ToolPalette {
             phase: Phase::Closed,
             registry_items: Vec::new(),
             custom_items: Vec::new(),
-            custom_dir: None,
-            custom_mtime: None,
+            custom_watches: Vec::new(),
             nucleo: Nucleo::new(Config::DEFAULT, Arc::new(|| {}), None, 1),
             matcher: Matcher::new(Config::DEFAULT),
         }
@@ -126,7 +132,7 @@ impl ToolPalette {
         !self.filtered.is_empty()
     }
 
-    pub fn sync(&mut self, input: &str, storage: &StateDir, cwd: &str) {
+    pub fn sync(&mut self, input: &str, storage: &StateDir, cwd: &str, home: Option<&Path>) {
         let Some(rest) = input.strip_prefix('$') else {
             self.close();
             return;
@@ -138,12 +144,19 @@ impl ToolPalette {
             return;
         }
         match body.split_once(char::is_whitespace) {
-            None => self.sync_name(body, hidden, storage, cwd),
+            None => self.sync_name(body, hidden, storage, cwd, home),
             Some((name, args)) => self.sync_args(input, name, args),
         }
     }
 
-    fn sync_name(&mut self, word: &str, hidden: bool, storage: &StateDir, cwd: &str) {
+    fn sync_name(
+        &mut self,
+        word: &str,
+        hidden: bool,
+        storage: &StateDir,
+        cwd: &str,
+        home: Option<&Path>,
+    ) {
         self.phase = Phase::Name { hidden };
         let registry = ToolRegistry::global();
         let names = registry.names();
@@ -152,7 +165,7 @@ impl ToolPalette {
             self.known_registry_names = names;
             self.registry_items = registry_descriptions(registry.iter());
         }
-        self.refresh_custom(storage, cwd);
+        self.refresh_custom(storage, cwd, home);
         // Always re-set: the args phase leaves the parameter items in place,
         // and `set_candidates` itself skips the matcher rebuild when the
         // names have not changed.
@@ -178,18 +191,36 @@ impl ToolPalette {
         self.run_pattern(word);
     }
 
-    /// Rescans the custom_tools registrations when their directory changed
-    /// since the last look; one `stat` per keystroke otherwise.
-    fn refresh_custom(&mut self, storage: &StateDir, cwd: &str) -> bool {
+    /// Rescans the custom_tools registrations when a registration's path or
+    /// mtime changed since the last look; one `stat` per YAML per keystroke
+    /// otherwise.
+    fn refresh_custom(&mut self, storage: &StateDir, cwd: &str, home: Option<&Path>) -> bool {
         let dir = project_dir(storage, Path::new(cwd)).join(CUSTOM_DIR);
-        let mtime = fs::metadata(&dir).and_then(|meta| meta.modified()).ok();
-        if self.custom_dir.as_deref() == Some(dir.as_path()) && mtime == self.custom_mtime {
+        let mut watches = vec![watch(dir.clone())];
+        if let Some(global_root) = global_tools_root(home) {
+            watches.push(watch(global_root.join(GLOBAL_REGISTRY_DIR)));
+        }
+        if watches == self.custom_watches {
             return false;
         }
         let root = project_root(Path::new(cwd));
-        self.custom_items = scan_custom_tools(&dir, &root, Path::new(cwd));
-        self.custom_dir = Some(dir);
-        self.custom_mtime = mtime;
+        self.custom_items = scan_custom_tools(&dir, &root, Path::new(cwd), false);
+        if let Some(global_root) = global_tools_root(home) {
+            let mut global = scan_custom_tools(
+                &global_root.join(GLOBAL_REGISTRY_DIR),
+                &global_root,
+                Path::new(cwd),
+                true,
+            );
+            let project_names: HashSet<&str> = self
+                .custom_items
+                .iter()
+                .map(|item| item.name.as_str())
+                .collect();
+            global.retain(|item| !project_names.contains(item.name.as_str()));
+            self.custom_items.extend(global);
+        }
+        self.custom_watches = watches;
         true
     }
 
@@ -574,12 +605,33 @@ fn registry_descriptions(snapshot: RegistrySnapshot) -> Vec<ToolItem> {
         .collect()
 }
 
-/// Reads the custom_tools plugin's registrations from
-/// `<project_dir>/custom_tools/**/*.yaml` — the same flat
-/// `{tags, description, body}` files its own list/read actions answer from.
-/// A registration with a `body` is a command tool and completes to its body;
-/// otherwise it names a project file, which completes to that file's path.
-fn scan_custom_tools(dir: &Path, root: &Path, cwd: &Path) -> Vec<ToolItem> {
+fn mtime_of(dir: &Path) -> Option<SystemTime> {
+    fs::metadata(dir).and_then(|meta| meta.modified()).ok()
+}
+
+/// Signature of a registration tree: every YAML below it and its mtime. A
+/// stat of the directory alone misses edits to existing files and additions
+/// inside an already-existing subdirectory.
+fn watch(dir: PathBuf) -> WatchSignature {
+    let mut files = Vec::new();
+    collect_yaml_files(&dir, &dir, 0, &mut files);
+    let signature = files
+        .into_iter()
+        .map(|rel| {
+            let mtime = mtime_of(&dir.join(&rel));
+            (rel, mtime)
+        })
+        .collect();
+    (dir, signature)
+}
+
+/// Reads the custom_tools plugin's registrations from the registry directory
+/// (per project under the state dir, or `~/.agents/custom_tools/.registry` for
+/// the global scope) — the same flat `{tags, description, body}` files its own
+/// list/read actions answer from. A registration with a `body` is a command
+/// tool and completes to its body; otherwise it names a file under `root`,
+/// which completes to that file's path.
+fn scan_custom_tools(dir: &Path, root: &Path, cwd: &Path, is_global: bool) -> Vec<ToolItem> {
     let mut files = Vec::new();
     collect_yaml_files(dir, dir, 0, &mut files);
     let mut items = Vec::new();
@@ -625,7 +677,11 @@ fn scan_custom_tools(dir: &Path, root: &Path, cwd: &Path) -> Vec<ToolItem> {
         } else {
             description.to_owned()
         };
-        let mut detail = format!("custom — {source}");
+        let mut detail = if is_global {
+            format!("custom — {source} · global")
+        } else {
+            format!("custom — {source}")
+        };
         if detail.chars().count() > DETAIL_MAX_CHARS {
             detail = detail.chars().take(DETAIL_MAX_CHARS).collect();
             detail.push('…');
@@ -764,7 +820,7 @@ mod tests {
     struct TestCtx {
         storage: StateDir,
         cwd: PathBuf,
-        _tmp: TempDir,
+        tmp: TempDir,
     }
 
     impl TestCtx {
@@ -773,16 +829,29 @@ mod tests {
             Self {
                 storage: StateDir::from_path(tmp.path().join("state")),
                 cwd: tmp.path().to_path_buf(),
-                _tmp: tmp,
+                tmp,
             }
         }
 
         fn sync(&self, palette: &mut ToolPalette, input: &str) {
-            palette.sync(input, &self.storage, &self.cwd.to_string_lossy());
+            self.sync_home(palette, input, None);
+        }
+
+        fn sync_home(&self, palette: &mut ToolPalette, input: &str, home: Option<&Path>) {
+            palette.sync(input, &self.storage, &self.cwd.to_string_lossy(), home);
         }
 
         fn register_custom(&self, name: &str, yaml: &str) {
             let dir = project_dir(&self.storage, &self.cwd).join(CUSTOM_DIR);
+            fs::create_dir_all(dir.join(Path::new(name).parent().unwrap())).unwrap();
+            fs::write(dir.join(format!("{name}{CUSTOM_META_SUFFIX}")), yaml).unwrap();
+        }
+
+        fn register_global(&self, home: &Path, name: &str, yaml: &str) {
+            let dir = home
+                .join(GLOBAL_TOOLS_PARTS[0])
+                .join(GLOBAL_TOOLS_PARTS[1])
+                .join(GLOBAL_REGISTRY_DIR);
             fs::create_dir_all(dir.join(Path::new(name).parent().unwrap())).unwrap();
             fs::write(dir.join(format!("{name}{CUSTOM_META_SUFFIX}")), yaml).unwrap();
         }
@@ -1049,6 +1118,57 @@ mod tests {
         ctx.register_custom("scripts/push.sh", PUSH_YAML);
         ctx.sync(&mut p, "$");
         assert!(names(&p).contains(&"scripts/push.sh".to_owned()));
+    }
+
+    #[test]
+    fn global_custom_tools_are_listed_and_marked() {
+        let ctx = TestCtx::new();
+        let home = ctx.tmp.path().to_path_buf();
+        ctx.register_global(&home, "deploy", DEPLOY_YAML);
+        let mut p = ctx.palette();
+        ctx.sync_home(&mut p, "$", Some(&home));
+        let row = p.items.iter().find(|i| i.name == "deploy").unwrap();
+        assert_eq!(row.detail, "custom — deploys · global");
+        ctx.sync_home(&mut p, "$deploy", Some(&home));
+        assert_eq!(tab(&mut p), "$bash git push --force-with-lease ");
+    }
+
+    #[test]
+    fn project_registration_shadows_same_named_global() {
+        let ctx = TestCtx::new();
+        let home = ctx.tmp.path().to_path_buf();
+        ctx.register_global(&home, "deploy", DEPLOY_YAML);
+        ctx.register_custom("deploy", DEPLOY_YAML);
+        let mut p = ctx.palette();
+        ctx.sync_home(&mut p, "$", Some(&home));
+        let rows: Vec<_> = p.items.iter().filter(|i| i.name == "deploy").collect();
+        assert_eq!(rows.len(), 1, "one entry despite both scopes");
+        assert_eq!(
+            rows[0].detail, "custom — deploys",
+            "the project registration wins"
+        );
+    }
+
+    #[test]
+    fn global_file_tool_completes_to_its_absolute_path() {
+        let ctx = TestCtx::new();
+        // A separate home, so the global root is not under cwd and cannot
+        // shrink to a cwd-relative path.
+        let home = TempDir::new().unwrap();
+        ctx.register_global(home.path(), "scripts/push.sh", PUSH_YAML);
+        let mut p = ctx.palette();
+        ctx.sync_home(&mut p, "$", Some(home.path()));
+        let row = p
+            .items
+            .iter()
+            .find(|i| i.name == "scripts/push.sh")
+            .unwrap();
+        let expected = home
+            .path()
+            .join(GLOBAL_TOOLS_PARTS[0])
+            .join(GLOBAL_TOOLS_PARTS[1])
+            .join("scripts/push.sh");
+        assert_eq!(row.insert, Some(expected.to_string_lossy().into_owned()));
     }
 
     fn key(code: KeyCode) -> KeyEvent {

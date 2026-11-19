@@ -59,6 +59,7 @@ fn defer_fn(lua: &Lua, #[ctx] plugin: Arc<str>, callback: Function, ms: u64) -> 
     let func = lua.create_registry_value(callback)?;
     let cancel = Arc::new(AtomicBool::new(false));
     if let Err(rejected) = queue.push(DeferredCallback {
+        span: tracing::Span::current(),
         func,
         delay: Duration::from_millis(ms),
         plugin,

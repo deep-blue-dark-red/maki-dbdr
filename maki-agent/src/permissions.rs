@@ -1058,6 +1058,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn enforce_denies_a_prompt_without_a_response_channel() {
+        smol::block_on(async {
+            // The one-shot CLI context has nobody to ask; a rule that would
+            // prompt must fail rather than be silently allowed.
+            let mgr = mgr_with(
+                PermissionsConfig {
+                    default: DefaultEffect::Prompt,
+                    rules: vec![],
+                    ..Default::default()
+                },
+                PathBuf::from(TEST_CWD),
+            );
+            let (tx, _rx) = flume::unbounded::<crate::Envelope>();
+            let event_tx = EventSender::new(tx, 0);
+            let err = mgr
+                .enforce(
+                    &ToolKey::native("bash"),
+                    &crate::tools::PermissionScopes::single("echo hi".into()),
+                    &event_tx,
+                    None,
+                    "call-1",
+                    &crate::CancelToken::none(),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().starts_with(PERMISSION_DENIED_PREFIX),
+                "unexpected error: {err}"
+            );
+        });
+    }
+
     fn mgr_with(config: PermissionsConfig, cwd: PathBuf) -> PermissionManager {
         let project_config = ProjectConfig::for_project(&cwd);
         PermissionManager::new(config, cwd, project_config, Arc::default())

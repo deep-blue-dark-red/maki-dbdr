@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::fmt::Display;
 use std::io::{self, Write};
+use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use color_eyre::Result;
@@ -12,11 +13,17 @@ use maki_providers::provider::provider_for_slug;
 use maki_providers::spec::{Owner, ProviderRegistry};
 use maki_providers::{AgentError, Timeouts, custom, dynamic};
 use maki_storage::StateDir;
-use maki_storage::log::RotatingFileWriter;
+use maki_storage::log::SessionLogWriter;
 use maki_storage::model::read_model;
+use maki_storage::session_span::{SESSION_TARGET, SessionLayer};
+use tracing::Level;
 use tracing_subscriber::EnvFilter;
-use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::filter::{Directive, LevelFilter};
 use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+
+use crate::log_format::{TabularFormat, take_event_session};
 
 const LOG_ENV: &str = "MAKI_LOG";
 const LOG_ENV_SHARED: &str = "RUST_LOG";
@@ -213,15 +220,17 @@ pub fn report_session_start(start_type: &'static str, session_id: Option<impl Di
     maki_otel::emit::session_started(start_type, id.as_deref());
 }
 
+type LogWriter = SessionLogWriter<fn() -> Option<Arc<str>>>;
+
 /// The writer every event goes through.
 ///
 /// A bare `Mutex` would do, except `tracing_subscriber`'s blanket impl unwraps
 /// the poison, so a single panic raised while a line was being written turned
 /// every later log call into a panic of its own. Taking the guard back out of
 /// the poison keeps a wounded process writing its own post mortem.
-struct SharedWriter(Mutex<RotatingFileWriter>);
+struct SharedWriter(Mutex<LogWriter>);
 
-struct SharedGuard<'a>(MutexGuard<'a, RotatingFileWriter>);
+struct SharedGuard<'a>(MutexGuard<'a, LogWriter>);
 
 impl Write for SharedGuard<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -288,19 +297,33 @@ fn sets_a_level(value: &str) -> bool {
 /// dir looked exactly like an idle one: no logs, no reason, no clue.
 pub fn init_logging(config: &maki_config::Config) {
     init_wire_logging(config);
-    let writer =
-        match RotatingFileWriter::new(config.storage.max_log_bytes, config.storage.max_log_files) {
-            Ok(writer) => writer,
-            Err(error) => {
-                eprintln!("maki: logging disabled, cannot open the log file: {error}");
-                return;
-            }
-        };
-    tracing_subscriber::fmt()
-        .json()
-        .with_env_filter(log_filter())
-        .with_writer(SharedWriter(Mutex::new(writer)))
+    let writer = match SessionLogWriter::new(
+        config.storage.max_log_bytes,
+        config.storage.max_log_files,
+        take_event_session as fn() -> Option<Arc<str>>,
+    ) {
+        Ok(writer) => writer,
+        Err(error) => {
+            eprintln!("maki: logging disabled, cannot open the log dir: {error}");
+            return;
+        }
+    };
+    tracing_subscriber::registry()
+        .with(log_filter().add_directive(session_span_directive()))
+        .with(SessionLayer)
+        .with(
+            tracing_subscriber::fmt::layer()
+                .event_format(TabularFormat::new())
+                .with_writer(SharedWriter(Mutex::new(writer))),
+        )
         .init();
+}
+
+/// Session spans stay on whatever the filter says, since routing log lines
+/// and wire logs both hang off them. They are only spans, never lines.
+fn session_span_directive() -> Directive {
+    Directive::from_str(&format!("{SESSION_TARGET}={}", Level::ERROR))
+        .expect("session span directive is a valid filter")
 }
 
 /// Wire logging is off unless `log_api` (or `MAKI_LOG_API`) turns it on. One
@@ -315,9 +338,13 @@ fn init_wire_logging(config: &maki_config::Config) {
 
 #[cfg(test)]
 mod tests {
+    use maki_storage::session_span::{SessionLayer, current_session, session_span};
     use test_case::test_case;
+    use tracing_subscriber::layer::SubscriberExt;
 
-    use super::{DEFAULT_LOG_LEVEL, build_log_filter};
+    use super::{DEFAULT_LOG_LEVEL, build_log_filter, session_span_directive};
+
+    const SESSION: &str = "session-under-filter";
 
     const FOREIGN: &str = "other_crate=debug";
     const FOREIGN_EMPTY_PIECES: &str = ",other_crate=debug,,";
@@ -348,5 +375,19 @@ mod tests {
         let rendered = build_log_filter(None, Some(FOREIGN)).to_string();
         assert!(rendered.contains(FOREIGN), "{FOREIGN} was dropped");
         assert!(rendered.contains(&DEFAULT_LOG_LEVEL.to_string()));
+    }
+
+    #[test_case(Some("off") ; "logging_off")]
+    #[test_case(Some("warn") ; "level_below_the_span")]
+    #[test_case(Some("other_crate=debug") ; "only_foreign_targets")]
+    fn session_span_survives_any_filter(ours: Option<&str>) {
+        let filter = build_log_filter(ours, None).add_directive(session_span_directive());
+        let subscriber = tracing_subscriber::registry()
+            .with(filter)
+            .with(SessionLayer);
+        tracing::subscriber::with_default(subscriber, || {
+            let _session = session_span(SESSION).entered();
+            assert_eq!(current_session().as_deref(), Some(SESSION));
+        });
     }
 }

@@ -189,6 +189,8 @@ mod tests {
     use super::*;
     use test_case::test_case;
 
+    const BIND_ATTEMPTS: usize = 5;
+
     #[test_case("code=abc&state=xyz", &[("code", "abc"), ("state", "xyz")] ; "basic_params")]
     #[test_case("msg=hello%20world&foo=bar%2Bbaz", &[("msg", "hello world"), ("foo", "bar+baz")] ; "percent_encoded")]
     #[test_case("name=%C3%A9", &[("name", "\u{e9}")] ; "multibyte_utf8")]
@@ -248,15 +250,26 @@ mod tests {
     #[test]
     fn bind_pins_requested_port() {
         smol::block_on(async {
-            let probe = smol::net::TcpListener::bind(("127.0.0.1", 0))
-                .await
-                .unwrap();
-            let port = probe.local_addr().unwrap().port();
-            drop(probe);
-
-            let server = CallbackServer::bind(Some(port), Some("/callback"), None)
-                .await
-                .unwrap();
+            // The probed port can be handed to a concurrent bind(0) before
+            // this test rebinds it; retry a bounded number of times so a real
+            // bind failure still fails the test instead of spinning forever.
+            let (server, port) = {
+                let mut attempt = 0;
+                loop {
+                    let probe = smol::net::TcpListener::bind(("127.0.0.1", 0))
+                        .await
+                        .unwrap();
+                    let port = probe.local_addr().unwrap().port();
+                    drop(probe);
+                    match CallbackServer::bind(Some(port), Some("/callback"), None).await {
+                        Ok(server) => break (server, port),
+                        Err(err) => {
+                            attempt += 1;
+                            assert!(attempt < BIND_ATTEMPTS, "cannot bind callback port: {err}");
+                        }
+                    }
+                }
+            };
             assert_eq!(server.port, port);
             assert_eq!(
                 server.redirect_uri(),

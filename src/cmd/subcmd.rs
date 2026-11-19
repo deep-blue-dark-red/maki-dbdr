@@ -1,12 +1,17 @@
 use std::env;
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 use color_eyre::Result;
 use color_eyre::eyre::{Context, bail};
 
+use crate::cli::{WorkflowAction, normalize_tool_name};
+
 use maki_agent::mcp::{config as mcp_config, oauth as mcp_oauth};
-use maki_agent::tools::ToolRegistry;
+use maki_agent::permissions::PermissionManager;
+use maki_agent::tools::{ToolFilter, ToolRegistry};
+use maki_config::ProjectConfig;
 use maki_config::project::{self, TrustMode};
 use maki_config::providers::{
     ProviderDef, ProvidersConfig, all_builtins, builtin_provider, resolve_api_key_env,
@@ -25,6 +30,8 @@ use maki_storage::model::persist_model;
 
 const PROTOCOL_CHOICES: &str = "openai, openai-responses, anthropic or google";
 const PROVIDERS_TOML_DOCS: &str = "https://maki.sh/docs/providers/";
+const WORKFLOW_TOOL: &str = "workflow";
+const INPUT_NOT_OBJECT_ERR: &str = "--input must be a JSON object";
 
 pub fn auth_login(provider: Option<&str>, storage: &StateDir) -> Result<()> {
     match provider {
@@ -620,6 +627,102 @@ pub fn outline(path: &str, no_plugins: bool, no_jit: bool, trust_mode: TrustMode
     Ok(())
 }
 
+/// The tool input for a subcommand. Flags left off are dropped rather than
+/// sent as null, so the tool applies its own defaults.
+fn workflow_input(action: WorkflowAction) -> Result<serde_json::Value> {
+    let mut input = match action {
+        WorkflowAction::List => serde_json::json!({"action": "list"}),
+        WorkflowAction::Show { name, runs } => {
+            serde_json::json!({"action": "show", "name": name, "runs": runs})
+        }
+        WorkflowAction::Run {
+            name,
+            input,
+            timeout,
+        } => {
+            let input: serde_json::Value =
+                serde_json::from_str(&input).context(INPUT_NOT_OBJECT_ERR)?;
+            if !input.is_object() {
+                bail!(INPUT_NOT_OBJECT_ERR);
+            }
+            serde_json::json!({"action": "run", "name": name, "input": input, "timeout_secs": timeout})
+        }
+        WorkflowAction::Test { name, repeat } => {
+            serde_json::json!({"action": "test", "name": name, "repeat": repeat})
+        }
+        WorkflowAction::Case { name, run_id } => {
+            serde_json::json!({"action": "case", "name": name, "run_id": run_id})
+        }
+    };
+    if let Some(fields) = input.as_object_mut() {
+        fields.retain(|_, value| !value.is_null());
+    }
+    Ok(input)
+}
+
+/// Runs the `workflow` tool with no session behind it. The script's own tool
+/// calls go through the user's permission rules, and one that would prompt is
+/// denied since nobody is there to answer; `--yolo` allows them all.
+pub fn workflow(
+    action: WorkflowAction,
+    yolo: bool,
+    allowed_tools: &[String],
+    disallowed_tools: &[String],
+    no_plugins: bool,
+    no_jit: bool,
+    trust_mode: TrustMode,
+) -> Result<()> {
+    let input = workflow_input(action)?;
+    // Load-bearing binding: dropping the host stops the Lua thread the tool
+    // runs on.
+    let (host, mut config) = super::cli_stack(no_plugins, no_jit, trust_mode)?;
+    config.permissions.yolo |= yolo || config.always_yolo;
+    if !allowed_tools.is_empty() {
+        config.agent.allowed_tools = allowed_tools
+            .iter()
+            .map(|t| normalize_tool_name(t))
+            .collect::<Result<Vec<_>>>()?;
+    }
+    if !disallowed_tools.is_empty() {
+        config.agent.disabled_tools.extend(
+            disallowed_tools
+                .iter()
+                .map(|tool| normalize_tool_name(tool))
+                .collect::<Result<Vec<_>>>()?,
+        );
+    }
+    let cwd = env::current_dir().unwrap_or_else(|_| ".".into());
+    let permissions = Arc::new(PermissionManager::new(
+        config.permissions,
+        cwd.clone(),
+        ProjectConfig::discover(&cwd),
+        host.plugin_rules(),
+    ));
+    let reg = ToolRegistry::global_arc();
+    let entry = reg
+        .get(WORKFLOW_TOOL)
+        .ok_or_else(|| color_eyre::eyre::eyre!("workflow tool not registered"))?;
+    let inv = entry
+        .tool
+        .parse(&input)
+        .map_err(|e| color_eyre::eyre::eyre!("parse workflow input: {e}"))?;
+    let mut ctx = maki_agent::tools::cli_tool_ctx_with(permissions);
+    // A workflow script can call tools; keep the caller's tool policy instead
+    // of the one-shot default of "everything".
+    ctx.config = config.agent.clone();
+    ctx.tool_filter = Arc::new(ToolFilter::from_config(
+        &config.agent,
+        ctx.model.as_ref(),
+        &[],
+    ));
+    let result = smol::block_on(async { inv.execute(&ctx).await });
+    match result.output {
+        Ok(output) => println!("{}", output.as_text()),
+        Err(e) => bail!("{e}"),
+    }
+    Ok(())
+}
+
 pub fn mcp_auth(server: &str, storage: &StateDir, trust_mode: TrustMode) -> Result<()> {
     smol::block_on(async {
         let cwd = env::current_dir().unwrap_or_else(|_| ".".into());
@@ -746,6 +849,34 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+
+    const WORKFLOW_NAME: &str = "triage";
+
+    #[test]
+    fn workflow_run_sends_parsed_input_and_drops_unset_flags() {
+        let input = workflow_input(WorkflowAction::Run {
+            name: WORKFLOW_NAME.into(),
+            input: r#"{"text":"boom"}"#.into(),
+            timeout: None,
+        })
+        .unwrap();
+        assert_eq!(
+            input,
+            serde_json::json!({"action": "run", "name": WORKFLOW_NAME, "input": {"text": "boom"}})
+        );
+    }
+
+    #[test_case("[1]" ; "array")]
+    #[test_case("not json" ; "malformed")]
+    fn workflow_run_rejects_input_that_is_not_an_object(raw: &str) {
+        let err = workflow_input(WorkflowAction::Run {
+            name: WORKFLOW_NAME.into(),
+            input: raw.into(),
+            timeout: None,
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains(INPUT_NOT_OBJECT_ERR));
+    }
 
     const CATALOG_SLUG: &str = "fireworks-ai";
     const OTHER_CATALOG_SLUG: &str = "togetherai";

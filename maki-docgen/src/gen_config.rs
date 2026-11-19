@@ -455,6 +455,8 @@ The `custom_tools` tool and `/custom_tools` command keep an index of executable 
 
 `…/state/maki/projects/<project-id>/custom_tools/`
 
+Tools can also be global: pass `global=true` on `write` to register under `~/.agents/custom_tools/` (scripts in that folder, the index in its `.registry/` subdirectory), so every project sees the tool. `list`/`read`/`info` cover both scopes, and a project registration shadows a same-named global one.
+
 Register a tool only when it saves tokens and will be reused in this or later sessions. Each one must run on the host from bash, support `--help`, and document its arguments; any language works. The picker can open, edit, or unregister tools; deleting a registration never deletes the file.
 
 Related pages: [Skills](/docs/skills/), [CLI](/docs/cli/), [Providers](/docs/providers/#providers-toml)."
