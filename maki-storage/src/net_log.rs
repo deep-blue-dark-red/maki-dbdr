@@ -45,12 +45,13 @@ mod tests {
         }
 
         fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-            self.0
-                .push((field.name().to_owned(), format!("{value:?}")));
+            self.0.push((field.name().to_owned(), format!("{value:?}")));
         }
     }
 
-    struct CaptureLayer(Arc<Mutex<Vec<Vec<(String, String)>>>>);
+    type RecordedEvent = Vec<(String, String)>;
+
+    struct CaptureLayer(Arc<Mutex<Vec<RecordedEvent>>>);
 
     impl<S: Subscriber> Layer<S> for CaptureLayer {
         fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {

@@ -738,7 +738,7 @@ pub fn generate_title<M: TitleSource>(messages: &[M]) -> String {
 
 // -- JSONL record types --
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(tag = "t")]
 enum LogRecord<M, U, T> {
     #[serde(rename = "header")]
@@ -766,6 +766,38 @@ enum LogRecord<M, U, T> {
         usage_by_model: HashMap<String, StoredTokenUsage>,
         #[serde(flatten)]
         meta: SessionMeta,
+    },
+}
+
+/// Borrowed mirror of [`LogRecord`] for zero-clone JSONL serialization.
+#[derive(Serialize)]
+#[serde(tag = "t")]
+enum LogRecordRef<'a, M, U, T> {
+    #[serde(rename = "header")]
+    Header {
+        v: u32,
+        id: MakiId,
+        model: &'a str,
+        cwd: &'a str,
+        created_at: u64,
+    },
+    #[serde(rename = "msg")]
+    Msg { d: &'a M },
+    #[serde(rename = "out")]
+    Out { id: &'a str, d: &'a T },
+    #[serde(rename = "sub_msg")]
+    SubMsg { sub: &'a str, d: &'a M },
+    #[serde(rename = "meta")]
+    Meta {
+        title: &'a str,
+        token_usage: &'a U,
+        updated_at: u64,
+        #[serde(skip_serializing_if = "<[StoredSubagent]>::is_empty")]
+        subagents: &'a [StoredSubagent],
+        #[serde(skip_serializing_if = "HashMap::is_empty")]
+        usage_by_model: &'a HashMap<String, StoredTokenUsage>,
+        #[serde(flatten)]
+        meta: &'a SessionMeta,
     },
 }
 
@@ -969,18 +1001,41 @@ impl SessionLog {
         T: Serialize,
     {
         claim.allows(session.id)?;
-        let log = Self::write_canonical(dir, session)?;
+        let (path, saved_len, saved_meta) = Self::write_canonical_file(dir, session)?;
         update_cwd_index(dir, &session.cwd, session.id, session.created_at)?;
-        Ok(log)
+        let file = OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .map_err(StorageError::from)?;
+        Ok(Self::cursor_from(session, file, saved_len, saved_meta))
     }
 
-    /// [`Self::rewrite`] without claiming the cwd index: migrating a legacy
-    /// file on load must not make that session the cwd's latest. Private, so a
-    /// claim is the only way in.
-    fn write_canonical<M, U, T>(
+    /// Rewrites the canonical file and updates the cwd index without opening a
+    /// long-lived append cursor (used by one-shot `Session::save`).
+    fn write_and_index<M, U, T>(
+        dir: &Path,
+        claim: &SessionClaim,
+        session: &Session<M, U, T>,
+    ) -> Result<(), SessionError>
+    where
+        M: Serialize,
+        U: Serialize,
+        T: Serialize,
+    {
+        claim.forget_cursor();
+        claim.allows(session.id)?;
+        Self::write_canonical_file(dir, session)?;
+        update_cwd_index(dir, &session.cwd, session.id, session.created_at)?;
+        Ok(())
+    }
+
+    /// Atomically writes the full JSONL session without claiming the cwd index
+    /// (migrating a legacy file on load must not make it the cwd's latest).
+    /// Returns `(path, bytes_written, trailing_meta_bytes)`.
+    fn write_canonical_file<M, U, T>(
         dir: &Path,
         session: &Session<M, U, T>,
-    ) -> Result<Self, SessionError>
+    ) -> Result<(PathBuf, u64, Vec<u8>), SessionError>
     where
         M: Serialize,
         U: Serialize,
@@ -991,7 +1046,7 @@ impl SessionLog {
         let tmp = path.with_extension("jsonl.tmp");
 
         let mut tmp_file = File::create(&tmp).map_err(StorageError::from)?;
-        write_full_session(&mut tmp_file, session)?;
+        let (written, meta) = write_full_session(&mut tmp_file, session)?;
         tmp_file.sync_data().map_err(StorageError::from)?;
         // Last thing before the rename: a write that never lands must not
         // spend an archive slot, since taking one prunes the oldest.
@@ -1002,11 +1057,7 @@ impl SessionLog {
         if let Err(e) = remove_legacy_files(dir, session.id) {
             warn!(error = %e, "legacy session files remain after rewrite");
         }
-        let file = OpenOptions::new()
-            .append(true)
-            .open(&path)
-            .map_err(StorageError::from)?;
-        Ok(Self::cursor_from(session, file))
+        Ok((path, written, meta))
     }
 
     pub fn session_id(&self) -> MakiId {
@@ -1031,43 +1082,17 @@ impl SessionLog {
         self.ensure_appendable(session)?;
 
         let mut buf = Vec::new();
-        let mut new_msg_count = self.saved_msg_count;
         let mut new_tool_ids = Vec::new();
-
-        for msg in &session.messages[self.saved_msg_count..] {
-            append_record(&mut buf, &LogRecord::<&M, &U, &T>::Msg { d: msg })?;
-            new_msg_count += 1;
-        }
-
-        for (id, output) in &session.tool_outputs {
-            if !self.saved_tool_ids.contains(id) {
-                append_record(
-                    &mut buf,
-                    &LogRecord::<&M, &U, &T>::Out {
-                        id: id.clone(),
-                        d: output,
-                    },
-                )?;
-                new_tool_ids.push(id.clone());
-            }
-        }
-
-        let mut new_sub_counts: Vec<(String, usize)> = Vec::new();
-        for (sub_id, msgs) in &session.subagent_messages {
-            let saved = self.saved_sub_msg_counts.get(sub_id).copied().unwrap_or(0);
-            for msg in &msgs[saved..] {
-                append_record(
-                    &mut buf,
-                    &LogRecord::<&M, &U, &T>::SubMsg {
-                        sub: sub_id.clone(),
-                        d: msg,
-                    },
-                )?;
-            }
-            if msgs.len() > saved {
-                new_sub_counts.push((sub_id.clone(), msgs.len()));
-            }
-        }
+        let mut new_sub_counts = Vec::new();
+        encode_body_records(
+            &mut buf,
+            session,
+            self.saved_msg_count,
+            |id| !self.saved_tool_ids.contains(id),
+            |sub_id| self.saved_sub_msg_counts.get(sub_id).copied().unwrap_or(0),
+            |id| new_tool_ids.push(id.to_owned()),
+            |sub_id, len| new_sub_counts.push((sub_id.to_owned(), len)),
+        )?;
 
         let meta = meta_record(session)?;
         if buf.is_empty() && meta == self.saved_meta {
@@ -1093,7 +1118,7 @@ impl SessionLog {
 
         self.saved_len += buf.len() as u64;
         self.appends += 1;
-        self.saved_msg_count = new_msg_count;
+        self.saved_msg_count = session.messages.len();
         self.saved_tool_ids.extend(new_tool_ids);
         for (sub_id, count) in new_sub_counts {
             self.saved_sub_msg_counts.insert(sub_id, count);
@@ -1103,13 +1128,12 @@ impl SessionLog {
         Ok(())
     }
 
-    fn cursor_from<M, U, T>(session: &Session<M, U, T>, file: File) -> Self
-    where
-        M: Serialize,
-        U: Serialize,
-        T: Serialize,
-    {
-        let saved_len = file.metadata().map(|m| m.len()).unwrap_or_default();
+    fn cursor_from<M, U, T>(
+        session: &Session<M, U, T>,
+        file: File,
+        saved_len: u64,
+        saved_meta: Vec<u8>,
+    ) -> Self {
         Self {
             session_id: session.id,
             file,
@@ -1120,7 +1144,7 @@ impl SessionLog {
             appends: 0,
             saved_tool_ids: session.tool_outputs.keys().cloned().collect(),
             saved_sub_msg_counts: sub_msg_snapshot(&session.subagent_messages),
-            saved_meta: meta_record(session).unwrap_or_default(),
+            saved_meta,
         }
     }
 
@@ -1171,6 +1195,47 @@ impl SessionLog {
     }
 }
 
+fn encode_body_records<M, U, T>(
+    buf: &mut Vec<u8>,
+    session: &Session<M, U, T>,
+    msg_start: usize,
+    mut include_tool: impl FnMut(&str) -> bool,
+    mut sub_start: impl FnMut(&str) -> usize,
+    mut on_tool: impl FnMut(&str),
+    mut on_sub: impl FnMut(&str, usize),
+) -> Result<(), SessionError>
+where
+    M: Serialize,
+    U: Serialize,
+    T: Serialize,
+{
+    for msg in &session.messages[msg_start..] {
+        append_record(buf, &LogRecordRef::<M, U, T>::Msg { d: msg })?;
+    }
+    for (id, output) in &session.tool_outputs {
+        if include_tool(id) {
+            append_record(buf, &LogRecordRef::<M, U, T>::Out { id, d: output })?;
+            on_tool(id);
+        }
+    }
+    for (sub_id, msgs) in &session.subagent_messages {
+        let saved = sub_start(sub_id);
+        for msg in &msgs[saved..] {
+            append_record(
+                buf,
+                &LogRecordRef::<M, U, T>::SubMsg {
+                    sub: sub_id,
+                    d: msg,
+                },
+            )?;
+        }
+        if msgs.len() > saved {
+            on_sub(sub_id, msgs.len());
+        }
+    }
+    Ok(())
+}
+
 fn meta_record<M, U, T>(session: &Session<M, U, T>) -> Result<Vec<u8>, SessionError>
 where
     M: Serialize,
@@ -1180,13 +1245,13 @@ where
     let mut buf = Vec::new();
     append_record(
         &mut buf,
-        &LogRecord::<&M, &U, &T>::Meta {
-            title: session.title.clone(),
+        &LogRecordRef::<M, U, T>::Meta {
+            title: &session.title,
             token_usage: &session.token_usage,
             updated_at: session.updated_at,
-            subagents: session.subagents.clone(),
-            usage_by_model: session.usage_by_model.clone(),
-            meta: session.meta.clone(),
+            subagents: &session.subagents,
+            usage_by_model: &session.usage_by_model,
+            meta: &session.meta,
         },
     )?;
     Ok(buf)
@@ -1195,7 +1260,7 @@ where
 fn write_full_session<M, U, T>(
     file: &mut File,
     session: &Session<M, U, T>,
-) -> Result<(), SessionError>
+) -> Result<(u64, Vec<u8>), SessionError>
 where
     M: Serialize,
     U: Serialize,
@@ -1204,40 +1269,19 @@ where
     let mut buf = Vec::new();
     append_record(
         &mut buf,
-        &LogRecord::<&M, &U, &T>::Header {
+        &LogRecordRef::<M, U, T>::Header {
             v: LOG_FORMAT_VERSION,
             id: session.id,
-            model: session.model.clone(),
-            cwd: session.cwd.clone(),
+            model: &session.model,
+            cwd: &session.cwd,
             created_at: session.created_at,
         },
     )?;
-    for msg in session.messages.iter() {
-        append_record(&mut buf, &LogRecord::<&M, &U, &T>::Msg { d: msg })?;
-    }
-    for (id, output) in &session.tool_outputs {
-        append_record(
-            &mut buf,
-            &LogRecord::<&M, &U, &T>::Out {
-                id: id.clone(),
-                d: output,
-            },
-        )?;
-    }
-    for (sub_id, msgs) in &session.subagent_messages {
-        for msg in msgs.iter() {
-            append_record(
-                &mut buf,
-                &LogRecord::<&M, &U, &T>::SubMsg {
-                    sub: sub_id.clone(),
-                    d: msg,
-                },
-            )?;
-        }
-    }
-    buf.extend_from_slice(&meta_record(session)?);
+    encode_body_records(&mut buf, session, 0, |_| true, |_| 0, |_| {}, |_, _| {})?;
+    let meta = meta_record(session)?;
+    buf.extend_from_slice(&meta);
     file.write_all(&buf).map_err(StorageError::from)?;
-    Ok(())
+    Ok((buf.len() as u64, meta))
 }
 
 fn append_record<R: Serialize>(buf: &mut Vec<u8>, record: &R) -> Result<(), SessionError> {
@@ -1430,6 +1474,23 @@ fn load_cwd_index(dir: &Path) -> HashMap<String, CwdIndexEntry> {
         .unwrap_or_default()
 }
 
+/// Loads the CWD index in `sessions_dir`, mutates it via `f`, and persists it
+/// atomically only when `f` reports a change.
+fn mutate_cwd_index<R>(
+    sessions_dir: &Path,
+    f: impl FnOnce(&mut HashMap<String, CwdIndexEntry>) -> (bool, R),
+) -> Result<R, StorageError> {
+    let mut index = load_cwd_index(sessions_dir);
+    let (changed, out) = f(&mut index);
+    if changed {
+        atomic_write(
+            &sessions_dir.join(CWD_INDEX_FILE),
+            &serde_json::to_vec(&index)?,
+        )?;
+    }
+    Ok(out)
+}
+
 /// Rewrites the directory's index row through `f`, which answers whether it
 /// changed anything. Shared by the setters so each one is a two-liner.
 fn mutate_cwd_entry(
@@ -1438,15 +1499,10 @@ fn mutate_cwd_entry(
     f: impl FnOnce(&mut CwdIndexEntry) -> bool,
 ) -> Result<(), StorageError> {
     let sessions_dir = dir.ensure_subdir(SESSIONS_DIR)?;
-    let mut index = load_cwd_index(&sessions_dir);
-    let entry = index.entry(cwd.to_string()).or_default();
-    if !f(entry) {
-        return Ok(());
-    }
-    atomic_write(
-        &sessions_dir.join(CWD_INDEX_FILE),
-        &serde_json::to_vec(&index)?,
-    )
+    mutate_cwd_index(&sessions_dir, |index| {
+        let entry = index.entry(cwd.to_string()).or_default();
+        (f(entry), ())
+    })
 }
 
 /// Names the alias a directory's session links are filed under, ahead of the
@@ -1571,23 +1627,22 @@ fn update_cwd_index(
     session_id: MakiId,
     created_at: u64,
 ) -> Result<(), StorageError> {
-    let mut index = load_cwd_index(dir);
-    let entry = index.entry(cwd.to_string()).or_default();
-    let id_str = session_id.to_string();
-    let mut changed = entry.latest.as_deref() != Some(id_str.as_str());
-    entry.latest = Some(id_str);
-    let alias = match &entry.name {
-        Some(name) => name.clone(),
-        None => {
-            let alias = default_alias(cwd);
-            entry.name = Some(alias.clone());
-            changed = true;
-            alias
-        }
-    };
-    if changed {
-        atomic_write(&dir.join(CWD_INDEX_FILE), &serde_json::to_vec(&index)?)?;
-    }
+    let alias = mutate_cwd_index(dir, |index| {
+        let entry = index.entry(cwd.to_string()).or_default();
+        let id_str = session_id.to_string();
+        let mut changed = entry.latest.as_deref() != Some(id_str.as_str());
+        entry.latest = Some(id_str);
+        let alias = match &entry.name {
+            Some(name) => name.clone(),
+            None => {
+                let alias = default_alias(cwd);
+                entry.name = Some(alias.clone());
+                changed = true;
+                alias
+            }
+        };
+        (changed, alias)
+    })?;
     link_session_log(dir, cwd, &alias, created_at, session_id)
 }
 
@@ -1788,7 +1843,7 @@ where
     };
     if let Err(e) = claim
         .allows(session.id)
-        .and_then(|()| SessionLog::write_canonical(dir, session).map(drop))
+        .and_then(|()| SessionLog::write_canonical_file(dir, session).map(drop))
     {
         warn!(error = %e, "failed migrate to canonical jsonl; keeping legacy file");
     }
@@ -1803,26 +1858,24 @@ fn try_remove(path: &Path) -> Result<bool, StorageError> {
 }
 
 fn remove_from_cwd_index(dir: &Path, session_id: MakiId) -> Result<(), StorageError> {
-    let mut index = load_cwd_index(dir);
-    let mut changed = false;
-    // The alias survives the session: it names the directory, so the next
-    // session there keeps filing links under it.
-    for entry in index.values_mut() {
-        if entry
-            .latest
-            .as_deref()
-            .is_some_and(|id| id.parse::<MakiId>() == Ok(session_id))
-        {
-            entry.latest = None;
-            changed = true;
+    mutate_cwd_index(dir, |index| {
+        let mut changed = false;
+        // The alias survives the session: it names the directory, so the next
+        // session there keeps filing links under it.
+        for entry in index.values_mut() {
+            if entry
+                .latest
+                .as_deref()
+                .is_some_and(|id| id.parse::<MakiId>() == Ok(session_id))
+            {
+                entry.latest = None;
+                changed = true;
+            }
         }
-    }
-    let before = index.len();
-    index.retain(|_, entry| entry.latest.is_some() || entry.name.is_some());
-    if changed || index.len() != before {
-        atomic_write(&dir.join(CWD_INDEX_FILE), &serde_json::to_vec(&index)?)?;
-    }
-    Ok(())
+        let before = index.len();
+        index.retain(|_, entry| entry.latest.is_some() || entry.name.is_some());
+        (changed || index.len() != before, ())
+    })
 }
 
 // -- Header scanning for session list --
@@ -2388,8 +2441,7 @@ where
 
     pub fn save_to(&mut self, claim: &SessionClaim, dir: &Path) -> Result<(), SessionError> {
         self.updated_at = now_epoch();
-        SessionLog::rewrite(dir, claim, self)?;
-        Ok(())
+        SessionLog::write_and_index(dir, claim, self)
     }
 
     pub fn load(id: MakiId, dir: &StateDir) -> Result<Self, SessionError> {
@@ -2464,13 +2516,15 @@ where
     }
 
     pub fn list_all_in(dir: &Path) -> Result<Vec<SessionSummary>, SessionError> {
-        let mut summaries = scan_headers(None, dir)?;
-        summaries.sort_unstable_by_key(|s| Reverse(s.updated_at));
-        Ok(summaries)
+        Self::list_filtered(None, dir)
     }
 
     pub fn list_in(cwd: &str, dir: &Path) -> Result<Vec<SessionSummary>, SessionError> {
-        let mut summaries = scan_headers(Some(cwd), dir)?;
+        Self::list_filtered(Some(cwd), dir)
+    }
+
+    fn list_filtered(cwd: Option<&str>, dir: &Path) -> Result<Vec<SessionSummary>, SessionError> {
+        let mut summaries = scan_headers(cwd, dir)?;
         summaries.sort_unstable_by_key(|s| Reverse(s.updated_at));
         Ok(summaries)
     }
