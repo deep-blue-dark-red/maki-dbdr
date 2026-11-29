@@ -383,7 +383,6 @@ impl ToolInvocation for LuaToolInvocation {
         if !self.has_header_fn {
             return HeaderFuture::Ready(HeaderResult::plain(plain_tool_args(&self.input)));
         }
-        let (reply_tx, reply_rx) = flume::bounded::<HeaderResult>(1);
         let tool = Arc::clone(&self.tool);
         let plugin = Arc::clone(&self.plugin);
         let input = self.input.clone();
@@ -392,21 +391,14 @@ impl ToolInvocation for LuaToolInvocation {
         HeaderFuture::Pending {
             fallback: fallback.clone(),
             fut: Box::pin(async move {
-                let sent = tx
-                    .send_async(Request::ComputeHeader {
-                        plugin: Arc::clone(&plugin),
-                        tool: Arc::clone(&tool),
-                        input,
-                        reply: reply_tx,
-                    })
-                    .await;
-                if sent.is_err() {
-                    return HeaderResult::plain(fallback);
-                }
-                reply_rx
-                    .recv_async()
-                    .await
-                    .unwrap_or_else(|_| HeaderResult::plain(fallback))
+                tx.ask_async(|reply| Request::ComputeHeader {
+                    plugin,
+                    tool,
+                    input,
+                    reply,
+                })
+                .await
+                .unwrap_or_else(|_| HeaderResult::plain(fallback))
             }),
         }
     }
@@ -436,24 +428,28 @@ impl ToolInvocation for LuaToolInvocation {
         let Some(id) = id else {
             return Box::pin(std::future::ready(()));
         };
-        let (reply_tx, reply_rx) = flume::bounded::<()>(1);
-        let req = Request::StartTool {
-            plugin: Arc::clone(&self.plugin),
-            tool: Arc::clone(&self.tool),
-            input: self.input.clone(),
-            live: LiveCtx {
-                event_tx: ctx.event_tx.clone(),
-                tool_use_id: id.clone(),
-            },
-            ctx: Box::new(LuaCtx::start(ctx)),
-            reply: reply_tx,
-            nested: crate::runtime::under_inflight_slot(),
+        let plugin = Arc::clone(&self.plugin);
+        let tool = Arc::clone(&self.tool);
+        let input = self.input.clone();
+        let live = LiveCtx {
+            event_tx: ctx.event_tx.clone(),
+            tool_use_id: id.clone(),
         };
+        let lua_ctx = Box::new(LuaCtx::start(ctx));
+        let nested = crate::runtime::under_inflight_slot();
         let tx = self.tx.clone();
         Box::pin(async move {
-            if tx.send_async(req).await.is_ok() {
-                let _ = reply_rx.recv_async().await;
-            }
+            let _ = tx
+                .ask_async(|reply| Request::StartTool {
+                    plugin,
+                    tool,
+                    input,
+                    live,
+                    ctx: lua_ctx,
+                    reply,
+                    nested,
+                })
+                .await;
         })
     }
 
@@ -461,26 +457,21 @@ impl ToolInvocation for LuaToolInvocation {
         match &self.permission_state {
             PermissionState::Ready(v) => Box::pin(std::future::ready(v.clone())),
             PermissionState::NeedsCompute => {
-                let (reply_tx, reply_rx) = flume::bounded(1);
                 let tx = self.tx.clone();
                 let plugin = Arc::clone(&self.plugin);
                 let tool = Arc::clone(&self.tool);
                 let input = self.input.clone();
                 let fallback = input.to_string();
                 Box::pin(async move {
-                    if tx
-                        .send_async(Request::ComputePermissionScopes {
+                    match tx
+                        .ask_async(|reply| Request::ComputePermissionScopes {
                             plugin,
                             tool,
                             input,
-                            reply: reply_tx,
+                            reply,
                         })
                         .await
-                        .is_err()
                     {
-                        return Some(PermissionScopes::force_prompt(fallback));
-                    }
-                    match reply_rx.recv_async().await {
                         Ok(Some(scopes)) => Some(scopes),
                         _ => Some(PermissionScopes::force_prompt(fallback)),
                     }

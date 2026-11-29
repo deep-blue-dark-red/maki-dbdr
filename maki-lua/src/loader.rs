@@ -554,30 +554,14 @@ impl PluginHost {
             let Some(builtin) = config.names.iter().find(|n| n.as_str() == bundled.name) else {
                 continue;
             };
-            let dir = &bundled.dir;
-            let init = dir
-                .get_file("init.lua")
-                .and_then(|f| f.contents_utf8())
-                .ok_or_else(|| PluginError::Lua {
-                    plugin: builtin.clone(),
-                    source: mlua::Error::runtime("bundled plugin missing init.lua"),
-                })?;
-            let permissions = bundled_permissions(bundled)?;
-            let name: Arc<str> = Arc::from(builtin.as_str());
             let opts = config
                 .opts
                 .get(builtin.as_str())
                 .cloned()
                 .map(Arc::new)
                 .unwrap_or_default();
-            self.send_load(
-                Arc::clone(&name),
-                vec![LoadChunk::bundled(name.as_ref(), init)],
-                LoadContext {
-                    opts,
-                    ..LoadContext::plain(None, permissions)
-                },
-            )?;
+            let (name, chunks, context) = prepare_bundled_load(bundled, opts)?;
+            self.send_load(name, chunks, context)?;
         }
         Ok(())
     }
@@ -588,28 +572,24 @@ impl PluginHost {
         chunks: Vec<LoadChunk>,
         context: LoadContext,
     ) -> Result<(), PluginError> {
-        let (reply_tx, reply_rx) = flume::bounded(1);
         self.inner
             .tx
-            .send(Request::LoadSource {
+            .ask(|reply| Request::LoadSource {
                 name,
                 chunks,
                 context,
-                reply: reply_tx,
+                reply,
             })
-            .map_err(|_| PluginError::HostDead)?;
-        reply_rx.recv().map_err(|_| PluginError::HostDead)?
+            .map_err(|_| PluginError::HostDead)?
     }
 
     /// Option specs declared by loaded plugins via `maki.api.register_options`,
     /// keyed by plugin name. Used by docgen.
     pub fn plugin_options(&self) -> Result<PluginOptionSpecs, PluginError> {
-        let (reply_tx, reply_rx) = flume::bounded(1);
         self.inner
             .tx
-            .send(Request::CollectPluginOptions { reply: reply_tx })
-            .map_err(|_| PluginError::HostDead)?;
-        reply_rx.recv().map_err(|_| PluginError::HostDead)
+            .ask(|reply| Request::CollectPluginOptions { reply })
+            .map_err(|_| PluginError::HostDead)
     }
 
     /// Runs a source as the global `init.lua`.
@@ -642,30 +622,25 @@ impl PluginHost {
         scope: ConfigScope,
         plugin_dir: Option<PathBuf>,
     ) -> Result<Option<RawConfig>, PluginError> {
-        let (reply_tx, reply_rx) = flume::bounded(1);
         self.inner
             .tx
-            .send(Request::RunInitLua {
+            .ask(|reply| Request::RunInitLua {
                 source,
                 scope,
                 plugin_dir,
-                reply: reply_tx,
+                reply,
             })
-            .map_err(|_| PluginError::HostDead)?;
-        reply_rx.recv().map_err(|_| PluginError::HostDead)?
+            .map_err(|_| PluginError::HostDead)?
     }
 
     pub fn unload(&self, plugin: &str) -> Result<(), PluginError> {
-        let (reply_tx, reply_rx) = flume::bounded(1);
         self.inner
             .tx
-            .send(Request::ClearPlugin {
+            .ask(|reply| Request::ClearPlugin {
                 plugin: Arc::from(plugin),
-                reply: reply_tx,
+                reply,
             })
-            .map_err(|_| PluginError::HostDead)?;
-        reply_rx.recv().map_err(|_| PluginError::HostDead)?;
-        Ok(())
+            .map_err(|_| PluginError::HostDead)
     }
 
     pub fn load_source(&self, name: &str, source: &str) -> Result<(), PluginError> {
@@ -725,12 +700,12 @@ impl PluginHost {
     /// Read after the init files have run, which is when the declared set is
     /// complete and before anything is installed.
     pub fn declared_packages(&self) -> Result<Vec<crate::api::pack::Declared>, PluginError> {
-        let (reply_tx, reply_rx) = flume::bounded(1);
-        self.inner
+        let (declared, _) = self
+            .inner
             .tx
-            .send(Request::CollectPackages { reply: reply_tx })
+            .ask(|reply| Request::CollectPackageContext { reply })
             .map_err(|_| PluginError::HostDead)?;
-        reply_rx.recv().map_err(|_| PluginError::HostDead)
+        Ok(declared)
     }
 
     fn run_pack_loader(
@@ -741,10 +716,9 @@ impl PluginHost {
         opts: PluginOpts,
     ) -> Result<(), PluginError> {
         check_plugin_compatibility(&package.name, Some(&package.dir))?;
-        let (reply_tx, reply_rx) = flume::bounded(1);
         self.inner
             .tx
-            .send(Request::RunPackLoader {
+            .ask(|reply| Request::RunPackLoader {
                 declared,
                 context: LoadContext {
                     plugin_dir: Some(package.dir.clone()),
@@ -753,10 +727,9 @@ impl PluginHost {
                     revision_guard: package.revision_guard.clone(),
                     package: true,
                 },
-                reply: reply_tx,
+                reply,
             })
-            .map_err(|_| PluginError::HostDead)?;
-        reply_rx.recv().map_err(|_| PluginError::HostDead)?
+            .map_err(|_| PluginError::HostDead)?
     }
 
     /// Loads one external package directory as a single owner.
@@ -838,12 +811,10 @@ impl PluginHost {
     /// One call and not a read followed by a close, because a Lua task can
     /// record an activation between the two and closing would strand it.
     pub fn seal_pack_ops(&self) -> Result<Vec<crate::api::pack::PackOp>, PluginError> {
-        let (reply_tx, reply_rx) = flume::bounded(1);
         self.inner
             .tx
-            .send(Request::SealPackOps { reply: reply_tx })
-            .map_err(|_| PluginError::HostDead)?;
-        reply_rx.recv().map_err(|_| PluginError::HostDead)
+            .ask(|reply| Request::TakePackOps { seal: true, reply })
+            .map_err(|_| PluginError::HostDead)
     }
 
     /// Takes the package operations Lua recorded, leaving the queue empty.
@@ -851,12 +822,10 @@ impl PluginHost {
     /// Called by the host after the initiating task has exited, which keeps a
     /// load off the thread that requested it.
     fn take_pending_pack_ops(&self) -> Result<Vec<crate::api::pack::PackOp>, PluginError> {
-        let (reply_tx, reply_rx) = flume::bounded(1);
         self.inner
             .tx
-            .send(Request::TakePackOps { reply: reply_tx })
-            .map_err(|_| PluginError::HostDead)?;
-        reply_rx.recv().map_err(|_| PluginError::HostDead)
+            .ask(|reply| Request::TakePackOps { seal: false, reply })
+            .map_err(|_| PluginError::HostDead)
     }
 
     /// Loads every package that should be loaded now: the `start/` ones, and
@@ -1135,16 +1104,14 @@ impl EventHandle {
         path: String,
         parallel: bool,
     ) -> flume::Receiver<PlanActionOutcome> {
-        let (reply, rx) = flume::bounded(1);
-        let _ = self.prio_tx.try_send(Request::RunPlanAction {
+        self.prio_tx.try_ask_rx(|reply| Request::RunPlanAction {
             session,
             generation,
             row,
             path,
             parallel,
             reply,
-        });
-        rx
+        })
     }
 
     /// Asks the `ui.plan_form*` chains what to draw for a draft that just
@@ -1157,14 +1124,12 @@ impl EventHandle {
         session: String,
         rows: Vec<PlanFormRow>,
     ) -> flume::Receiver<Option<PlanMenu>> {
-        let (reply, rx) = flume::bounded(1);
-        let _ = self.prio_tx.try_send(Request::OpenPlanForm {
+        self.prio_tx.try_ask_rx(|reply| Request::OpenPlanForm {
             path,
             session,
             rows,
             reply,
-        });
-        rx
+        })
     }
 
     /// True when no runtime is draining requests. Production handles stay
@@ -1206,18 +1171,15 @@ impl EventHandle {
     }
 
     pub fn collect_prompt_slots(&self) -> ResolvedSlots {
-        let (tx, rx) = flume::bounded(1);
-        let _ = self.tx.send(Request::CollectPromptSlots { reply: tx });
-        rx.recv().unwrap_or_default()
+        self.tx
+            .ask(|reply| Request::CollectPromptSlots { reply })
+            .unwrap_or_default()
     }
 
     pub fn package_context(&self) -> Result<crate::pack::PackContext, String> {
-        let (reply_tx, reply_rx) = flume::bounded(1);
-        self.tx
-            .send(Request::CollectPackageContext { reply: reply_tx })
-            .map_err(|_| PACK_STATE_UNAVAILABLE.to_owned())?;
-        let (declared, active) = reply_rx
-            .recv()
+        let (declared, active) = self
+            .tx
+            .ask(|reply| Request::CollectPackageContext { reply })
             .map_err(|_| PACK_STATE_UNAVAILABLE.to_owned())?;
         let installed = crate::pack::installed_names()
             .ok_or_else(|| "could not read the package lockfile".to_owned())?;
@@ -1226,9 +1188,10 @@ impl EventHandle {
     }
 
     pub async fn collect_prompt_slots_async(&self) -> ResolvedSlots {
-        let (tx, rx) = flume::bounded(1);
-        let _ = self.tx.send(Request::CollectPromptSlots { reply: tx });
-        rx.recv_async().await.unwrap_or_default()
+        self.tx
+            .ask_async(|reply| Request::CollectPromptSlots { reply })
+            .await
+            .unwrap_or_default()
     }
 
     pub fn request_restore(&self, item: RestoreItem, event_tx: maki_agent::EventSender) {
@@ -1376,23 +1339,60 @@ impl EventHandle {
             .is_ok()
     }
 
-    /// Unload a loaded plugin by name. This is a synchronous request.
+    /// Unload a loaded plugin by name (fire-and-forget from UI thread).
     pub fn unload_plugin(&self, name: &str) {
-        let (reply, _rx) = flume::bounded(1);
-        let _ = self.tx.send(Request::ClearPlugin {
+        let _ = self.tx.try_ask_rx(|reply| Request::ClearPlugin {
             plugin: Arc::from(name),
             reply,
         });
     }
 
-    /// Load a builtin plugin by name. This is a synchronous request.
+    /// Load a bundled plugin by name through the standard `Request::LoadSource`
+    /// path (preserving `drain_barrier`, `LoadChunk::bundled`, and manifest
+    /// permissions, fire-and-forget from UI thread).
     pub fn load_builtin(&self, name: &str) {
-        let (reply, _rx) = flume::bounded(1);
-        let _ = self.tx.send(Request::LoadBuiltin {
-            name: Arc::from(name),
-            reply,
-        });
+        let Some(bundled) = BUNDLED_PLUGINS.iter().find(|p| p.name == name) else {
+            tracing::warn!(plugin = %name, "unknown bundled plugin");
+            return;
+        };
+        match prepare_bundled_load(bundled, PluginOpts::default()) {
+            Ok((plugin_name, chunks, context)) => {
+                let _ = self.tx.try_ask_rx(|reply| Request::LoadSource {
+                    name: plugin_name,
+                    chunks,
+                    context,
+                    reply,
+                });
+            }
+            Err(e) => {
+                tracing::warn!(plugin = %name, error = %e, "failed to prepare builtin");
+            }
+        }
     }
+}
+
+fn prepare_bundled_load(
+    bundled: &BundledPlugin,
+    opts: PluginOpts,
+) -> Result<(Arc<str>, Vec<LoadChunk>, LoadContext), PluginError> {
+    let init = bundled
+        .dir
+        .get_file("init.lua")
+        .and_then(|f| f.contents_utf8())
+        .ok_or_else(|| PluginError::Lua {
+            plugin: bundled.name.to_owned(),
+            source: mlua::Error::runtime("bundled plugin missing init.lua"),
+        })?;
+    let permissions = bundled_permissions(bundled)?;
+    let name: Arc<str> = Arc::from(bundled.name);
+    Ok((
+        Arc::clone(&name),
+        vec![LoadChunk::bundled(name.as_ref(), init)],
+        LoadContext {
+            opts,
+            ..LoadContext::plain(None, permissions)
+        },
+    ))
 }
 
 #[cfg(test)]

@@ -383,6 +383,35 @@ impl RequestTx {
             .map_err(|_| LuaThreadGone)
     }
 
+    pub fn ask<R>(
+        &self,
+        build: impl FnOnce(flume::Sender<R>) -> Request,
+    ) -> Result<R, LuaThreadGone> {
+        let (reply_tx, reply_rx) = flume::bounded(1);
+        self.send(build(reply_tx))?;
+        reply_rx.recv().map_err(|_| LuaThreadGone)
+    }
+
+    pub async fn ask_async<R>(
+        &self,
+        build: impl FnOnce(flume::Sender<R>) -> Request,
+    ) -> Result<R, LuaThreadGone> {
+        let (reply_tx, reply_rx) = flume::bounded(1);
+        self.send_async(build(reply_tx)).await?;
+        reply_rx.recv_async().await.map_err(|_| LuaThreadGone)
+    }
+
+    /// Fire a non-blocking request and return the one-shot reply receiver
+    /// (for UI-thread callers that poll or select on the reply later).
+    pub fn try_ask_rx<R>(
+        &self,
+        build: impl FnOnce(flume::Sender<R>) -> Request,
+    ) -> flume::Receiver<R> {
+        let (reply_tx, reply_rx) = flume::bounded(1);
+        let _ = self.try_send(build(reply_tx));
+        reply_rx
+    }
+
     pub fn is_disconnected(&self) -> bool {
         self.0.is_disconnected()
     }
@@ -409,15 +438,10 @@ pub enum Request {
     /// Fire `SessionEnd` for one session, then reap the jobs it owned.
     EndSession(EndSession),
     /// Takes the package operations Lua recorded, leaving the queue empty.
+    /// When `seal` is true, closes the queue atomically in the same message so
+    /// no Lua task can slip an activation into a queue nobody reads again.
     TakePackOps {
-        reply: flume::Sender<Vec<crate::api::pack::PackOp>>,
-    },
-    /// Closes the queue and hands over whatever is still in it.
-    ///
-    /// Both halves in one message on purpose: a Lua task can record an
-    /// activation between a read and a separate close, and closing without
-    /// taking would strand it in a queue nobody reads again.
-    SealPackOps {
+        seal: bool,
         reply: flume::Sender<Vec<crate::api::pack::PackOp>>,
     },
     LoadSource {
@@ -481,10 +505,6 @@ pub enum Request {
         plugin: Arc<str>,
         reply: flume::Sender<()>,
     },
-    LoadBuiltin {
-        name: Arc<str>,
-        reply: flume::Sender<()>,
-    },
     RunInitLua {
         source: String,
         scope: ConfigScope,
@@ -505,11 +525,7 @@ pub enum Request {
     CollectPluginOptions {
         reply: flume::Sender<PluginOptionSpecs>,
     },
-    /// Packages `init.lua` declared. Read after the init files have run, since
-    /// that is when the declared set is complete.
-    CollectPackages {
-        reply: flume::Sender<Vec<crate::api::pack::Declared>>,
-    },
+    /// Packages `init.lua` declared and currently active package names.
     CollectPackageContext {
         reply: flume::Sender<(Vec<crate::api::pack::Declared>, BTreeSet<String>)>,
     },
@@ -2438,28 +2454,24 @@ impl LuaRuntime {
         if let Some(owner) = self.plugins.borrow_mut().remove(name) {
             revision_guard = owner.revision_guard;
             for (_, tk) in owner.tools {
-                if let Err(e) = self.lua.remove_registry_value(tk.handler) {
-                    tracing::warn!(plugin = name, error = %e, "failed to drop lua handler key");
+                for (label, key) in [
+                    ("handler", Some(tk.handler)),
+                    ("header", tk.header),
+                    ("restore", tk.restore),
+                    ("start", tk.start),
+                    ("permission_scopes", tk.permission_scopes),
+                    ("describe", tk.describe),
+                ] {
+                    if let Some(k) = key
+                        && let Err(e) = self.lua.remove_registry_value(k)
+                    {
+                        tracing::warn!(plugin = name, key = label, error = %e, "failed to drop lua tool key");
+                    }
                 }
-                if let Some(sk) = tk.header
-                    && let Err(e) = self.lua.remove_registry_value(sk)
-                {
-                    tracing::warn!(plugin = name, error = %e, "failed to drop lua header key");
-                }
-                if let Some(sk) = tk.permission_scopes
-                    && let Err(e) = self.lua.remove_registry_value(sk)
-                {
-                    tracing::warn!(plugin = name, error = %e, "failed to drop lua permission_scopes key");
-                }
-                if let Some(sk) = tk.start
-                    && let Err(e) = self.lua.remove_registry_value(sk)
-                {
-                    tracing::warn!(plugin = name, error = %e, "failed to drop lua start key");
-                }
-                if let Some(sk) = tk.describe
-                    && let Err(e) = self.lua.remove_registry_value(sk)
-                {
-                    tracing::warn!(plugin = name, error = %e, "failed to drop lua describe key");
+            }
+            for (_, view) in owner.views {
+                if let Err(e) = self.lua.remove_registry_value(view.restore) {
+                    tracing::warn!(plugin = name, error = %e, "failed to drop lua view restore key");
                 }
             }
         }
@@ -4217,14 +4229,11 @@ pub fn spawn(
                             }.instrument(span.clone()))
                             .detach();
                         }
-                        Request::TakePackOps { reply } => {
-                            let ops =
-                                with_packs(&rt.lua, |packs| std::mem::take(&mut packs.pending));
-                            let _ = reply.send(ops);
-                        }
-                        Request::SealPackOps { reply } => {
+                        Request::TakePackOps { seal, reply } => {
                             let ops = with_packs(&rt.lua, |packs| {
-                                packs.drained = true;
+                                if seal {
+                                    packs.drained = true;
+                                }
                                 std::mem::take(&mut packs.pending)
                             });
                             let _ = reply.send(ops);
@@ -4296,45 +4305,6 @@ pub fn spawn(
                         Request::ClearPlugin { plugin, reply } => {
                             drain_barrier(&rt.lua, &ex, &gate, &spawn_rx).await;
                             rt.clear_plugin(&plugin);
-                            let _ = reply.send(());
-                        }
-                        Request::LoadBuiltin { name, reply } => {
-                            gate.drain().await;
-                            let found = crate::loader::BUNDLED_PLUGINS.iter().find(|p| p.name == name.as_ref());
-                            let res = match found {
-                                Some(bp) => {
-                                    let init = bp.dir.get_file("init.lua")
-                                        .and_then(|f| f.contents_utf8())
-                                        .map(|s| s.to_owned());
-                                    if let Some(src) = init {
-                                        rt.load_source(
-                                            Arc::clone(&name),
-                                            PluginLoad::Chunks(&[LoadChunk::new(
-                                                name.as_ref(),
-                                                src,
-                                            )]),
-                                            LoadContext::plain(
-                                                None,
-                                                PluginPermissions::trusted(),
-                                            ),
-                                            None,
-                                        )
-                                        .await
-                                    } else {
-                                        Err(PluginError::Lua {
-                                            plugin: name.to_string(),
-                                            source: mlua::Error::runtime("bundled plugin missing init.lua"),
-                                        })
-                                    }
-                                }
-                                None => Err(PluginError::Lua {
-                                    plugin: name.to_string(),
-                                    source: mlua::Error::runtime("unknown bundled plugin"),
-                                }),
-                            };
-                            if let Err(e) = res {
-                                tracing::warn!(plugin = %name, error = %e, "failed to load builtin");
-                            }
                             let _ = reply.send(());
                         }
                         Request::RunPlanAction {
@@ -4508,10 +4478,6 @@ pub fn spawn(
                         }
                         Request::CollectPluginOptions { reply } => {
                             let _ = reply.send(collect_plugin_options(&rt.lua));
-                        }
-                        Request::CollectPackages { reply } => {
-                            let declared = with_packs(&rt.lua, |packs| packs.specs.clone());
-                            let _ = reply.send(declared);
                         }
                         Request::CollectPackageContext { reply } => {
                             let context = with_packs(&rt.lua, |packs| {

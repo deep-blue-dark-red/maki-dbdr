@@ -35,13 +35,11 @@ impl SlotHook {
     /// down, leaves the value as it found it. A missing opinion is not a
     /// failure of whatever asked for it.
     fn send(&self, run: HookRun) -> BoxFuture<'_, Verdict> {
-        let (reply, answer) = flume::bounded(1);
-        let request = Request::RunHook { run, reply };
         Box::pin(async move {
-            if self.tx.send_async(request).await.is_err() {
-                return Verdict::Unchanged;
-            }
-            answer.recv_async().await.unwrap_or(Verdict::Unchanged)
+            self.tx
+                .ask_async(|reply| Request::RunHook { run, reply })
+                .await
+                .unwrap_or(Verdict::Unchanged)
         })
     }
 }
