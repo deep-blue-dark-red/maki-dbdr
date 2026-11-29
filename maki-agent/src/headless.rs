@@ -276,15 +276,8 @@ fn spawn_inner(params: InteractiveParams, interactive: bool) -> (InteractiveHand
             let mut run_id: u64 = 0;
 
             while let Ok(input) = input_rx.recv_async().await {
-                let (trigger, cancel) = CancelToken::new();
-                let cancel_task = smol::spawn({
-                    let cancel_rx = cancel_rx.clone();
-                    async move {
-                        if cancel_rx.recv_async().await.is_ok() {
-                            trigger.cancel();
-                        }
-                    }
-                });
+                let (cancel, watch) = cancel_on_request(cancel_rx.clone());
+                let cancel_task = smol::spawn(watch);
 
                 // MCP connects in the background, so a prompt that beats it waits
                 // here instead of shipping a turn without the MCP tools. The wait
@@ -407,6 +400,18 @@ fn spawn_inner(params: InteractiveParams, interactive: bool) -> (InteractiveHand
     )
 }
 
+fn cancel_on_request(cancel_rx: flume::Receiver<()>) -> (CancelToken, impl Future<Output = ()>) {
+    let (trigger, cancel) = CancelToken::new();
+    // A dropped trigger fires, so with no canceller left it must outlive the run.
+    let watch = async move {
+        match cancel_rx.recv_async().await {
+            Ok(()) => trigger.cancel(),
+            Err(_) => std::future::pending().await,
+        }
+    };
+    (cancel, watch)
+}
+
 /// Waits for a session task that has nothing left to do but tear MCP down,
 /// dropping it if that wedges. Safe to bound: the event stream already ended
 /// (see [`run_session`]), and dropping the task cannot resurrect it.
@@ -455,6 +460,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use futures_lite::future::poll_once;
+    use test_case::test_case;
 
     use super::*;
     use crate::mcp::McpCommand;
@@ -466,6 +472,23 @@ mod tests {
     const BODY_EVENT: &str = "the body's event must be delivered before the close";
     const STILL_WORKING: &str = "await_shutdown must not return while the task still works";
     const TASK_DROPPED: &str = "await_shutdown dropped a task that had work left";
+    const CANCEL_STATE: &str = "the run token must be cancelled only when a cancel was sent";
+
+    /// `maki -p` drops every sender of its handle but the prompt, so a
+    /// vanished canceller must read as "never cancelled", not as a cancel.
+    #[test_case(false, false ; "dropped_canceller_keeps_the_run_alive")]
+    #[test_case(true,  true  ; "cancel_request_cancels")]
+    fn cancel_on_request_fires_only_on_request(send: bool, expect_cancelled: bool) {
+        let (cancel_tx, cancel_rx) = flume::bounded(1);
+        let (cancel, watch) = cancel_on_request(cancel_rx);
+        if send {
+            cancel_tx.send(()).unwrap();
+        }
+        drop(cancel_tx);
+        let mut watch = pin!(watch);
+        let _ = smol::block_on(poll_once(watch.as_mut()));
+        assert_eq!(cancel.is_cancelled(), expect_cancelled, "{CANCEL_STATE}");
+    }
 
     #[test]
     fn extract_tool_names_filters_valid_entries() {
