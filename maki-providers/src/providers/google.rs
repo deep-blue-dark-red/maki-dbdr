@@ -234,13 +234,14 @@ impl Google {
         let url = self.stream_url(&model.id);
         let json_body = serde_json::to_vec(&body)?;
 
-        super::log_api_request(&url, &json_body, &body, "contents");
         let request = self
             .build_request("POST", &url)
             .header("content-type", "application/json")
             .body(json_body)?;
 
-        let response = self.client.send_async(request).await?;
+        let response =
+            super::send_api_request(&self.client, request, &body, &crate::cache_guard::GOOGLE)
+                .await?;
         let status = response.status().as_u16();
 
         if status == 200 {
@@ -272,6 +273,7 @@ impl Provider for Google {
             // The URL embeds `auth.base_url` and the API key, both user config,
             // so a malformed value fails here rather than poisoning a panic.
             let request = self.build_request("GET", &url).body(())?;
+            maki_storage::net_log::log_http_request("google_list_models", &request);
             let mut response = client.send_async(request).await?;
             if response.status().as_u16() != 200 {
                 return Err(AgentError::from_response(response).await);
@@ -527,6 +529,8 @@ struct SseUsageMetadata {
     #[serde(default)]
     candidates_token_count: u32,
     #[serde(default)]
+    thoughts_token_count: u32,
+    #[serde(default)]
     cached_content_token_count: Option<u32>,
 }
 
@@ -635,11 +639,15 @@ async fn parse_sse(
         }
 
         if let Some(meta) = chunk.usage_metadata {
-            usage.input = meta.prompt_token_count;
-            usage.output = meta.candidates_token_count;
             if let Some(cached) = meta.cached_content_token_count {
                 usage.cache_read = cached;
             }
+            // Google's prompt count includes cache hits; TokenUsage keeps them separate.
+            usage.input = meta.prompt_token_count.saturating_sub(usage.cache_read);
+            usage.output = meta
+                .candidates_token_count
+                .saturating_add(meta.thoughts_token_count);
+            usage.reasoning = meta.thoughts_token_count;
         }
 
         let Some(candidates) = chunk.candidates else {
@@ -843,8 +851,8 @@ mod tests {
 
         // Clamped to the model's max thinking budget (half of 8192 output tokens).
         assert_eq!(
-            body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
-            4096
+            body["generationConfig"]["thinkingConfig"],
+            json!({"includeThoughts": true, "thinkingBudget": 4096})
         );
     }
 
@@ -1225,10 +1233,12 @@ mod tests {
 
     #[test]
     fn parse_sse_thinking_part() {
-        let data = b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"thinking...\",\"thought\":true,\"thoughtSignature\":\"sig1\"}]}},{\"content\":{\"parts\":[{\"text\":\"answer\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":20}}\n\n";
+        let data = b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"thinking...\",\"thought\":true,\"thoughtSignature\":\"sig1\"}]}},{\"content\":{\"parts\":[{\"text\":\"answer\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":20,\"thoughtsTokenCount\":30}}\n\n";
         let response = mock_response(data);
         let (tx, _rx) = flume::unbounded();
         let result = smol::block_on(parse_sse(response, &tx, Duration::from_secs(30))).unwrap();
+        assert_eq!(result.usage.output, 50);
+        assert_eq!(result.usage.reasoning, 30);
         assert!(matches!(
             &result.message.content[0],
             ContentBlock::Thinking { thinking, signature } if thinking == "thinking..." && signature.as_deref() == Some("sig1")
@@ -1275,14 +1285,69 @@ mod tests {
         ));
     }
 
+    #[test_case(None, 100 ; "missing_cache")]
+    #[test_case(Some(0), 100 ; "zero_cache")]
+    #[test_case(Some(50), 50 ; "partially_cached")]
+    #[test_case(Some(100), 0 ; "fully_cached")]
+    #[test_case(Some(150), 0 ; "cache_exceeds_prompt")]
+    fn parse_sse_cached_tokens(cached: Option<u32>, expected_input: u32) {
+        let mut metadata = json!({"promptTokenCount": 100, "candidatesTokenCount": 10});
+        if let Some(cached) = cached {
+            metadata["cachedContentTokenCount"] = json!(cached);
+        }
+        let data = format!("data: {}\n\n", json!({"usageMetadata": metadata}));
+        let response = mock_response(data.leak().as_bytes());
+        let (tx, _rx) = flume::unbounded();
+        let result = smol::block_on(parse_sse(response, &tx, Duration::from_secs(30))).unwrap();
+        assert_eq!(result.usage.input, expected_input);
+        assert_eq!(result.usage.output, 10);
+        assert_eq!(result.usage.cache_read, cached.unwrap_or_default());
+    }
+
+    #[test_case(None, 50, 50 ; "missing_cache_preserves_previous")]
+    #[test_case(Some(0), 100, 0 ; "zero_cache_clears_previous")]
+    #[test_case(Some(25), 75, 25 ; "present_cache_replaces_previous")]
+    fn parse_sse_cached_tokens_across_chunks(
+        cached: Option<u32>,
+        expected_input: u32,
+        expected_cache_read: u32,
+    ) {
+        let mut metadata = json!({"promptTokenCount": 100, "candidatesTokenCount": 10});
+        if let Some(cached) = cached {
+            metadata["cachedContentTokenCount"] = json!(cached);
+        }
+        let initial_metadata = json!({
+            "promptTokenCount": 80,
+            "candidatesTokenCount": 1,
+            "cachedContentTokenCount": 50,
+        });
+        let data = format!(
+            "data: {}\n\ndata: {}\n\n",
+            json!({"usageMetadata": initial_metadata}),
+            json!({"usageMetadata": metadata}),
+        );
+        let response = mock_response(data.leak().as_bytes());
+        let (tx, _rx) = flume::unbounded();
+        let result = smol::block_on(parse_sse(response, &tx, Duration::from_secs(30))).unwrap();
+        assert_eq!(result.usage.input, expected_input);
+        assert_eq!(result.usage.output, 10);
+        assert_eq!(result.usage.cache_read, expected_cache_read);
+    }
+
     #[test]
-    fn parse_sse_cached_tokens() {
-        let data = b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":100,\"candidatesTokenCount\":10,\"cachedContentTokenCount\":50}}\n\n";
+    fn cached_google_usage_bills_uncached_and_cached_separately() {
+        let data = b"data: {\"usageMetadata\":{\"promptTokenCount\":13448,\"candidatesTokenCount\":87,\"cachedContentTokenCount\":11377}}\n\n";
         let response = mock_response(data);
         let (tx, _rx) = flume::unbounded();
         let result = smol::block_on(parse_sse(response, &tx, Duration::from_secs(30))).unwrap();
-        assert_eq!(result.usage.input, 100);
-        assert_eq!(result.usage.output, 10);
-        assert_eq!(result.usage.cache_read, 50);
+        let mut model = test_model();
+        model.pricing = ModelPricing::per_million(3.0, 15.0, 0.0, 0.15);
+        assert_eq!(result.usage.total_input(), 13_448);
+        let cost = model.billed_cost(&result.usage, false).unwrap();
+        let expected = (2_071.0 * 3.0 + 11_377.0 * 0.15 + 87.0 * 15.0) / 1_000_000.0;
+        assert!(
+            (cost - expected).abs() < 1e-9,
+            "got {cost}, want {expected}"
+        );
     }
 }

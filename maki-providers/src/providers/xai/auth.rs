@@ -121,6 +121,7 @@ fn post_form(url: &str, body: &str, timeout: Duration) -> Result<(u16, String), 
         builder = builder.header(key, value);
     }
     let request = builder.body(body.as_bytes().to_vec())?;
+    maki_storage::net_log::log_http_request("xai_oauth", &request);
     let mut resp = client.send(request).map_err(|e| AgentError::Config {
         message: format!("xAI OAuth request: {e}"),
     })?;

@@ -418,9 +418,10 @@ impl Anthropic {
         if !betas.is_empty() {
             builder = builder.header("anthropic-beta", betas.join(","));
         }
-        super::log_api_request(&self.url_for(MESSAGES_PATH), &json_body, body, "messages");
         let request = builder.body(json_body)?;
-        let response = self.client.send_async(request).await?;
+        let response =
+            super::send_api_request(&self.client, request, body, &crate::cache_guard::ANTHROPIC)
+                .await?;
         let status = response.status().as_u16();
 
         if status == 200 {
@@ -441,6 +442,7 @@ impl Anthropic {
             }
 
             let request = self.build_request("GET", &path).body(())?;
+            maki_storage::net_log::log_http_request("anthropic_list_models", &request);
             let mut response = self.client.send_async(request).await?;
             if response.status().as_u16() != 200 {
                 return Err(AgentError::from_response(response).await);
@@ -544,6 +546,7 @@ impl Provider for Anthropic {
                 .build_request("GET", USAGE_PATH)
                 .header("anthropic-beta", OAUTH_BETA)
                 .body(())?;
+            maki_storage::net_log::log_http_request("anthropic_fetch_usage", &request);
             let mut response = self.client.send_async(request).await?;
             if response.status().as_u16() != 200 {
                 return Err(AgentError::from_response(response).await);

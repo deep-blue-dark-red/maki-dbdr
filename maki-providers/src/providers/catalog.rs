@@ -17,7 +17,7 @@ use std::time::{Duration, SystemTime};
 use flume::Sender;
 use isahc::config::{Configurable, VersionNegotiation};
 use isahc::{AsyncReadResponseExt, HttpClient, Request};
-use maki_config::providers::{ProvidersConfig, builtin_provider};
+use maki_config::providers::{ProvidersConfig, builtin_provider, configured_base_url};
 use serde_json::Value;
 use tracing::{debug, warn};
 
@@ -202,8 +202,10 @@ impl ProviderData {
     }
 
     fn auth_for(&self, api_key: &str) -> Result<ResolvedAuth, AgentError> {
-        Ok(ResolvedAuth::new(&self.slug, self.auth_headers(api_key))?
-            .with_base_url(self.base_url.clone()))
+        let def = ProvidersConfig::load_or_default();
+        let base_url =
+            configured_base_url(&self.slug, def.get(&self.slug)).or_else(|| self.base_url.clone());
+        Ok(ResolvedAuth::new(&self.slug, self.auth_headers(api_key))?.with_base_url(base_url))
     }
 
     pub fn build_auth(&self, state_dir: &StateDir) -> Result<Authentication, AgentError> {
@@ -590,6 +592,7 @@ async fn fetch_remote_catalog_async(
         .uri(CATALOG_URL)
         .header("user-agent", user_agent())
         .body(())?;
+    maki_storage::net_log::log_http_request("models_dev_catalog", &request);
 
     let mut resp = client.send_async(request).await.map_err(|e| {
         warn!(error = %e, CATALOG_URL, "failed to fetch catalog");
@@ -793,7 +796,6 @@ impl CatalogTransport {
                     MESSAGES_PATH
                 );
                 let json_body = serde_json::to_vec(&body)?;
-                super::log_api_request(&url, &json_body, &body, "messages");
                 let request = auth
                     .configure_request(
                         Request::builder()
@@ -805,7 +807,13 @@ impl CatalogTransport {
                     )
                     .body(json_body)?;
                 debug!(model = %model.id, "sending Anthropic-format request via catalog");
-                let response = self.client.send_async(request).await?;
+                let response = super::send_api_request(
+                    &self.client,
+                    request,
+                    &body,
+                    &crate::cache_guard::ANTHROPIC,
+                )
+                .await?;
                 if response.status().as_u16() == 200 {
                     crate::providers::sse_captured!(
                         response,
@@ -1495,6 +1503,50 @@ mod tests {
             _ => panic!("expected KeyBased"),
         }
         unsafe { std::env::remove_var("MAKI_TEST_AUTH_KEY") };
+    }
+
+    #[test]
+    fn catalog_auth_env_base_url_overrides_catalog() {
+        let slug = "maki-test-catalog-base-41827";
+        let env_var = maki_config::providers::base_url_env_var(slug);
+        unsafe { std::env::set_var(&env_var, "http://env.local/v1") };
+        let catalog = CatalogProvider {
+            name: "Test".into(),
+            env: vec![],
+            npm: "@ai-sdk/openai-compatible".into(),
+            api: Some("http://catalog.local/v1".into()),
+            models: HashMap::new(),
+        };
+        let data = ProviderData::new(
+            slug.into(),
+            &catalog,
+            EndpointType::ChatCompletions,
+            HashMap::new(),
+        );
+        let auth = data.auth_for("sk-test").unwrap();
+        unsafe { std::env::remove_var(&env_var) };
+        assert_eq!(auth.base_url.as_deref(), Some("http://env.local/v1"));
+    }
+
+    #[test]
+    fn catalog_auth_keeps_catalog_base_url_without_override() {
+        let catalog = CatalogProvider {
+            name: "Test".into(),
+            env: vec![],
+            npm: "@ai-sdk/openai-compatible".into(),
+            api: Some("http://catalog.local/v1".into()),
+            models: HashMap::new(),
+        };
+        let data = ProviderData::new(
+            "maki-test-catalog-no-override".into(),
+            &catalog,
+            EndpointType::ChatCompletions,
+            HashMap::new(),
+        );
+        assert_eq!(
+            data.auth_for("sk-test").unwrap().base_url.as_deref(),
+            Some("http://catalog.local/v1")
+        );
     }
 
     #[test]

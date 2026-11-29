@@ -11,19 +11,21 @@ use maki_config::{ModelPolicy, ProviderConfig};
 use maki_providers::model::{Model, ModelError, ModelTier};
 use maki_providers::provider::provider_for_slug;
 use maki_providers::spec::{Owner, ProviderRegistry};
-use maki_providers::{AgentError, Timeouts, custom, dynamic};
+use maki_providers::{AgentError, Timeouts, WIRE_TARGET, custom, dynamic};
 use maki_storage::StateDir;
 use maki_storage::log::SessionLogWriter;
 use maki_storage::model::read_model;
 use maki_storage::session_span::{SESSION_TARGET, SessionLayer};
 use tracing::Level;
 use tracing_subscriber::EnvFilter;
-use tracing_subscriber::filter::{Directive, LevelFilter};
+use tracing_subscriber::Layer;
+use tracing_subscriber::filter::{Directive, LevelFilter, Targets};
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::log_format::{TabularFormat, take_event_session};
+use crate::wire_trace::{WireLayer, install_curl_verbose_switch, wire_targets};
 
 const LOG_ENV: &str = "MAKI_LOG";
 const LOG_ENV_SHARED: &str = "RUST_LOG";
@@ -308,15 +310,34 @@ pub fn init_logging(config: &maki_config::Config) {
             return;
         }
     };
+    install_curl_verbose_switch();
     tracing_subscriber::registry()
-        .with(log_filter().add_directive(session_span_directive()))
-        .with(SessionLayer)
+        .with(SessionLayer.with_filter(session_targets()))
+        .with(WireLayer(maki_providers::log_curl_event).with_filter(wire_targets()))
         .with(
             tracing_subscriber::fmt::layer()
                 .event_format(TabularFormat::new())
-                .with_writer(SharedWriter(Mutex::new(writer))),
+                .with_writer(SharedWriter(Mutex::new(writer)))
+                .with_filter(
+                    log_filter()
+                        .add_directive(session_span_directive())
+                        .add_directive(wire_span_directive()),
+                ),
         )
         .init();
+}
+
+/// Each layer filters for itself, so what the wire log needs from curl never
+/// reaches the log file and never depends on the log level.
+fn session_targets() -> Targets {
+    Targets::new().with_target(SESSION_TARGET, Level::ERROR)
+}
+
+/// The wire span only marks a request for the wire log; in a log line it
+/// would be a word of noise before every provider message.
+fn wire_span_directive() -> Directive {
+    Directive::from_str(&format!("{WIRE_TARGET}={}", LevelFilter::OFF))
+        .expect("wire span directive is a valid filter")
 }
 
 /// Session spans stay on whatever the filter says, since routing log lines

@@ -1,3 +1,4 @@
+pub mod cache_guard;
 mod child_env;
 pub(crate) mod error;
 pub(crate) mod image;
@@ -34,6 +35,7 @@ pub use providers::openai::auth as openai_auth;
 pub use providers::update_api_log_symlink;
 pub use providers::xai::auth as xai_auth;
 pub use providers::{KeyHeader, KeyPool, KeyRotation, ResolvedAuth};
+pub use providers::{WIRE_TARGET, log_curl_event};
 pub use tokens::{ContextGauge, estimate_message_tokens, estimate_prompt_tokens};
 pub use types::{
     ContentBlock, EMPTY_RESPONSE_MARKER, Effort, EffortDialect, IMAGE_EVICTED_NOTE,

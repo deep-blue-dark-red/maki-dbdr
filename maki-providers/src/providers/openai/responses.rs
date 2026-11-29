@@ -211,7 +211,6 @@ async fn post_responses(
     let json_body = serde_json::to_vec(body)?;
     let url = format!("{base}{RESPONSES_PATH}");
 
-    super::super::log_api_request(&url, &json_body, body, "input");
     let request = auth
         .configure_request(
             Request::builder()
@@ -228,7 +227,13 @@ async fn post_responses(
         "sending Responses API request"
     );
 
-    let response = client.send_async(request).await?;
+    let response = super::super::send_api_request(
+        client,
+        request,
+        body,
+        &crate::cache_guard::OPENAI_RESPONSES,
+    )
+    .await?;
     let status = response.status().as_u16();
 
     if status == 200 {

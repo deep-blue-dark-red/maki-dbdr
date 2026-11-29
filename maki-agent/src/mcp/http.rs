@@ -154,9 +154,11 @@ impl HttpTransport {
 
     async fn send_http(
         &self,
+        call: &str,
         http_req: Request<Vec<u8>>,
     ) -> Result<(StatusCode, HeaderMap, String), McpError> {
         let server = self.server();
+        maki_storage::net_log::log_http_request(call, &http_req);
         let mut response =
             self.client
                 .send_async(http_req)
@@ -259,7 +261,8 @@ impl McpTransport for HttpTransport {
                 let http_req =
                     self.build_request(Method::POST, encode()?, &negotiated, auth.as_deref())?;
 
-                let (status, headers, body_str) = self.send_http(http_req).await?;
+                let call = format!("mcp_request:{method}");
+                let (status, headers, body_str) = self.send_http(&call, http_req).await?;
 
                 if status == StatusCode::UNAUTHORIZED
                     && !refreshed
@@ -332,7 +335,8 @@ impl McpTransport for HttpTransport {
             let auth = self.auth.lock().await.clone();
             let http_req = self.build_request(Method::POST, body, &negotiated, auth.as_deref())?;
 
-            let (status, _, _) = self.send_http(http_req).await?;
+            let call = format!("mcp_notification:{method}");
+            let (status, _, _) = self.send_http(&call, http_req).await?;
 
             if !status.is_success() && status != StatusCode::ACCEPTED {
                 return Err(McpError::HttpError {
@@ -363,6 +367,7 @@ impl McpTransport for HttpTransport {
             // Best-effort by design: a failed session DELETE only leaves the
             // server holding state until it times out. Silent, though, gave no
             // way to tell an idle shutdown apart from a server never released.
+            maki_storage::net_log::log_http_request("mcp_session_delete", &req);
             if let Err(e) = self.client.send_async(req).await {
                 warn!(server = %self.name, error = %e, "MCP session DELETE failed");
             }

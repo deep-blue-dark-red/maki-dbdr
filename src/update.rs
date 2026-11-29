@@ -58,6 +58,7 @@ pub enum UpdateError {
 
 fn fetch_script() -> Result<String, UpdateError> {
     use isahc::ReadResponseExt;
+    maki_storage::net_log::log_http("update_install_script", "GET", INSTALL_SCRIPT_URL);
     isahc::get(INSTALL_SCRIPT_URL)
         .and_then(|mut r| r.text().map_err(Into::into))
         .map_err(|source| UpdateError::Fetch {

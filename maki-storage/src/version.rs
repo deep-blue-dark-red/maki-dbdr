@@ -69,6 +69,7 @@ fn parse_tag(bytes: &[u8]) -> Result<String, VersionError> {
 /// cannot read. Callers keep their original error when this also fails,
 /// since the TLS error is the useful one to show.
 pub fn curl_fetch(url: &str) -> io::Result<Vec<u8>> {
+    crate::net_log::log_http("curl_fetch", "GET", url);
     let max_time = CONNECT_TIMEOUT + REQUEST_TIMEOUT;
     let out = Command::new("curl")
         .args(["-fsSL", "-A", "maki", "--max-time"])
@@ -90,7 +91,9 @@ pub fn fetch_latest() -> Result<String, VersionError> {
 }
 
 fn fetch_bytes() -> Result<Vec<u8>, VersionError> {
-    let mut resp = client()?.send(request()?)?;
+    let req = request()?;
+    crate::net_log::log_http_request("version_check", &req);
+    let mut resp = client()?.send(req)?;
     if !resp.status().is_success() {
         return Err(VersionError::Status(resp.status().as_u16()));
     }
@@ -98,7 +101,9 @@ fn fetch_bytes() -> Result<Vec<u8>, VersionError> {
 }
 
 pub async fn fetch_latest_async() -> Result<String, VersionError> {
-    let mut resp = client()?.send_async(request()?).await?;
+    let req = request()?;
+    crate::net_log::log_http_request("version_check", &req);
+    let mut resp = client()?.send_async(req).await?;
     if !resp.status().is_success() {
         return Err(VersionError::Status(resp.status().as_u16()));
     }

@@ -30,6 +30,7 @@ pub async fn register_client(
         .body(serde_json::to_vec(&body).map_err(|e| OAuthError::Other(e.to_string()))?)
         .map_err(|e| OAuthError::Other(e.to_string()))?;
 
+    maki_storage::net_log::log_http_request("mcp_oauth_register", &req);
     let mut response = client
         .send_async(req)
         .await

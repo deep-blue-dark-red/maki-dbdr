@@ -191,6 +191,7 @@ impl Copilot {
         )
         .body(())?;
 
+        maki_storage::net_log::log_http_request("copilot_list_models", &request);
         let mut response = self.client.send_async(request).await?;
         if !response.status().is_success() {
             return Err(AgentError::from_response(response).await);
@@ -242,12 +243,6 @@ impl Copilot {
         }
 
         let json_body = serde_json::to_vec(&body)?;
-        super::log_api_request(
-            &format!("{}{CHAT_COMPLETIONS_PATH}", auth.endpoint),
-            &json_body,
-            &body,
-            "messages",
-        );
         let request = self
             .build_post(
                 &auth,
@@ -256,7 +251,13 @@ impl Copilot {
                 &body,
             )?
             .body(json_body)?;
-        let response = self.client.send_async(request).await?;
+        let response = super::send_api_request(
+            &self.client,
+            request,
+            &body,
+            &crate::cache_guard::OPENAI_CHAT,
+        )
+        .await?;
         if response.status().is_success() {
             super::sse_captured!(
                 response,
@@ -325,17 +326,13 @@ impl Copilot {
         let auth = self.auth().await?;
         let body = messages_body(model, messages, system, tools, thinking);
         let json_body = serde_json::to_vec(&body)?;
-        super::log_api_request(
-            &format!("{}{MESSAGES_PATH}", auth.endpoint),
-            &json_body,
-            &body,
-            "messages",
-        );
         let request = self
             .build_post(&auth, MESSAGES_PATH, Some("conversation-agent"), &body)?
             .header("anthropic-version", "2023-06-01")
             .body(json_body)?;
-        let response = self.client.send_async(request).await?;
+        let response =
+            super::send_api_request(&self.client, request, &body, &crate::cache_guard::ANTHROPIC)
+                .await?;
         if response.status().is_success() {
             super::sse_captured!(
                 response,
@@ -640,6 +637,7 @@ async fn try_discover_api_endpoint(
         .header("user-agent", super::user_agent())
         .body(serde_json::to_vec(&body)?)?;
 
+    maki_storage::net_log::log_http_request("copilot_discover_endpoint", &request);
     let mut response = client.send_async(request).await?;
     if !response.status().is_success() {
         return Err(AgentError::from_response(response).await);

@@ -113,6 +113,7 @@ fn request_device_code() -> Result<DeviceCodeResponse, AgentError> {
         .uri(DEVICE_CODE_URL)
         .header("content-type", "application/json")
         .body(json_body)?;
+    maki_storage::net_log::log_http_request("openai_oauth_device_code", &request);
 
     let mut resp = client.send(request).map_err(|e| AgentError::Config {
         message: format!("device code request: {e}"),
@@ -155,6 +156,7 @@ fn poll_device_token(device: &DeviceCodeResponse) -> Result<DeviceTokenResponse,
             .uri(DEVICE_TOKEN_URL)
             .header("content-type", "application/json")
             .body(json_body.clone())?;
+        maki_storage::net_log::log_http_request("openai_oauth_device_poll", &request);
 
         let mut resp = client.send(request).map_err(|e| AgentError::Config {
             message: format!("device token poll: {e}"),
@@ -199,6 +201,7 @@ fn exchange_authorization_code(
         .uri(OAUTH_TOKEN_URL)
         .header("content-type", "application/x-www-form-urlencoded")
         .body(form_body.into_bytes())?;
+    maki_storage::net_log::log_http_request("openai_oauth_token_exchange", &request);
 
     let mut resp = client.send(request).map_err(|e| AgentError::Config {
         message: format!("token exchange: {e}"),
@@ -257,6 +260,7 @@ pub(crate) fn refresh_tokens(tokens: &OAuthTokens) -> Result<OAuthTokens, AgentE
         .uri(OAUTH_TOKEN_URL)
         .header("content-type", "application/x-www-form-urlencoded")
         .body(form_body.into_bytes())?;
+    maki_storage::net_log::log_http_request("openai_oauth_token_refresh", &request);
 
     let mut resp = client.send(request).map_err(|e| AgentError::Config {
         message: format!("OpenAI token refresh: {e}"),

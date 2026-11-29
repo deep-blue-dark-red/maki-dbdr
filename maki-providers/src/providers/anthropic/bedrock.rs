@@ -184,6 +184,7 @@ fn fetch_container_credentials(
         builder = builder.header("Authorization", token.trim());
     }
     let request = builder.body(Vec::<u8>::new())?;
+    maki_storage::net_log::log_http_request("bedrock_container_creds", &request);
 
     let mut resp = client.send(request).map_err(|e| AgentError::Config {
         message: format!("container creds request: {e}"),
@@ -628,12 +629,17 @@ impl Provider for Bedrock {
                     builder = builder.header(k.as_str(), v.as_str());
                 }
             }
-            super::super::log_api_request(&url, &json_body, &body, "messages");
             let request = builder.body(json_body)?;
 
             debug!(model = %model_id, region = %auth.region, "sending Bedrock request");
 
-            let mut response = self.client.send_async(request).await?;
+            let mut response = super::super::send_api_request(
+                &self.client,
+                request,
+                &body,
+                &crate::cache_guard::ANTHROPIC,
+            )
+            .await?;
             let status = response.status().as_u16();
             if status != 200 {
                 return Err(AgentError::from_response(response).await);
@@ -693,8 +699,8 @@ impl Provider for Bedrock {
             }
             .await;
 
-            let content_type = super::super::content_type_header(&response);
-            super::super::log_api_response(status, content_type.as_deref(), capture.as_deref());
+            let head = super::super::response_head(&response);
+            super::super::log_api_response(status, head, capture.as_deref());
             result
         })
     }

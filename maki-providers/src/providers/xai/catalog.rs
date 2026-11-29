@@ -213,6 +213,7 @@ fn fetch_catalog(access: &str) -> FetchOutcome {
         Err(_) => return FetchOutcome::Transient,
     };
 
+    maki_storage::net_log::log_http_request("xai_catalog", &request);
     let mut resp = match client.send(request) {
         Ok(resp) => resp,
         Err(e) => {

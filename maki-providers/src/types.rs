@@ -520,7 +520,37 @@ pub(crate) const FALLBACK_MAX_THINKING_BUDGET: u32 = 32_768;
 /// generation early, at 4.7; the other families joined at 5.
 const ADAPTIVE_SINCE: (u32, u32) = (5, 0);
 const ADAPTIVE_SINCE_OPUS: (u32, u32) = (4, 7);
+const GEMINI_LEVEL_SINCE: u32 = 3;
 const OPUS: &str = "opus";
+const GEMINI: &str = "gemini";
+const LATEST: &str = "latest";
+const SNAPSHOT_DATE_LEN: usize = "20250514".len();
+
+fn version_number(token: &str) -> Option<u32> {
+    token
+        .parse()
+        .ok()
+        .filter(|_| token.len() < SNAPSHOT_DATE_LEN)
+}
+
+/// Gemini 3+ and the `-latest` aliases take `thinkingLevel` (`low`, `medium`,
+/// `high`) in place of `thinkingBudget`. Only the 2.x series speaks budgets;
+/// `minimal` is omitted from the dialect because Pro and Gemini 4 reject it
+/// with a 400.
+fn uses_google_thinking_level(model_id: &str) -> bool {
+    let mut tokens = model_id
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .skip_while(|token| *token != GEMINI)
+        .skip(1);
+    let Some(first) = tokens.next() else {
+        return false;
+    };
+    if let Some(major) = version_number(first) {
+        major >= GEMINI_LEVEL_SINCE
+    } else {
+        tokens.any(|token| token == LATEST)
+    }
+}
 
 /// `claude-opus-4.7` -> `("opus", (4, 7))`, `claude-opus-5-1m` -> `("opus", (5, 0))`.
 /// Copilot writes the version with a dot, hence the two separators. Legacy ids
@@ -688,6 +718,12 @@ pub mod dialect {
     /// `output_config.effort` on Anthropic adaptive-thinking models. The API
     /// has native adaptive mode, so Adaptive sends no effort.
     pub const ANTHROPIC_ADAPTIVE: EffortDialect = EffortDialect {
+        supported: &[Low, Medium, High],
+        adaptive: None,
+        off: None,
+    };
+    /// Gemini 3+ `thinkingLevel`. Pro and Gemini 4 reject `minimal`.
+    pub const GEMINI: EffortDialect = EffortDialect {
         supported: &[Low, Medium, High],
         adaptive: None,
         off: None,
@@ -913,13 +949,25 @@ impl ThinkingConfig {
     /// `max` is Google's own documented ceiling on thinking, which is a
     /// capability and so part of resolving the level, not a trim.
     pub fn apply_google_thinking(self, body: &mut Value, model: &Model, max: u32) {
+        if uses_google_thinking_level(&model.id) {
+            if matches!(self, Self::Off) {
+                return;
+            }
+            let mut config = json!({"includeThoughts": true});
+            if let Some(level) = self.effort_str(&dialect::GEMINI, model) {
+                config["thinkingLevel"] = json!(level);
+            }
+            body["generationConfig"]["thinkingConfig"] = config;
+            return;
+        }
         match self.request_budget(model, Some(max)) {
             Budgeted::Off => {}
             Budgeted::Adaptive => {
                 body["generationConfig"]["thinkingConfig"] = json!({"includeThoughts": true});
             }
             Budgeted::Tokens(n) => {
-                body["generationConfig"]["thinkingConfig"] = json!({"thinkingBudget": n});
+                body["generationConfig"]["thinkingConfig"] =
+                    json!({"includeThoughts": true, "thinkingBudget": n});
             }
         }
     }
@@ -1672,22 +1720,29 @@ mod tests {
     /// Roomy enough that the request ceiling is not what binds.
     const ROOMY_OUTPUT: Option<u32> = Some(65_536);
 
-    #[test_case(ThinkingConfig::Off, ROOMY_OUTPUT, json!({})                                                                  ; "off")]
-    #[test_case(ThinkingConfig::Adaptive, ROOMY_OUTPUT, json!({"generationConfig": {"thinkingConfig": {"includeThoughts": true}}}) ; "adaptive")]
-    #[test_case(ThinkingConfig::Budget(4096), ROOMY_OUTPUT, json!({"generationConfig": {"thinkingConfig": {"thinkingBudget": 4096}}}) ; "budget")]
-    #[test_case(ThinkingConfig::Budget(10000), ROOMY_OUTPUT, json!({"generationConfig": {"thinkingConfig": {"thinkingBudget": 8192}}}) ; "budget_clamped_to_googles_cap")]
+    #[test_case(ThinkingConfig::Off, "gemini-2.5-pro", ROOMY_OUTPUT, json!({}) ; "off")]
+    #[test_case(ThinkingConfig::Adaptive, "gemini-2.5-pro", ROOMY_OUTPUT, json!({"generationConfig": {"thinkingConfig": {"includeThoughts": true}}}) ; "adaptive")]
+    #[test_case(ThinkingConfig::Budget(4096), "gemini-2.5-pro", ROOMY_OUTPUT, json!({"generationConfig": {"thinkingConfig": {"includeThoughts": true, "thinkingBudget": 4096}}}) ; "budget")]
+    #[test_case(ThinkingConfig::Budget(10000), "gemini-2.5-pro", ROOMY_OUTPUT, json!({"generationConfig": {"thinkingConfig": {"includeThoughts": true, "thinkingBudget": 8192}}}) ; "budget_clamped_to_googles_cap")]
     // Half the `maxOutputTokens` the same request carries, or the answer has
     // nowhere to land.
-    #[test_case(ThinkingConfig::Budget(10000), Some(GOOGLE_CAP), json!({"generationConfig": {"thinkingConfig": {"thinkingBudget": 4096}}}) ; "budget_cut_to_what_the_request_can_house")]
+    #[test_case(ThinkingConfig::Budget(10000), "gemini-2.5-pro", Some(GOOGLE_CAP), json!({"generationConfig": {"thinkingConfig": {"includeThoughts": true, "thinkingBudget": 4096}}}) ; "budget_cut_to_what_the_request_can_house")]
+    #[test_case(ThinkingConfig::Off, "gemini-4-argon", ROOMY_OUTPUT, json!({}) ; "off_level_model")]
+    #[test_case(ThinkingConfig::Adaptive, "gemini-4-argon", ROOMY_OUTPUT, json!({"generationConfig": {"thinkingConfig": {"includeThoughts": true}}}) ; "adaptive_level_model")]
+    #[test_case(ThinkingConfig::Effort(Minimal), "gemini-4-argon", ROOMY_OUTPUT, json!({"generationConfig": {"thinkingConfig": {"includeThoughts": true, "thinkingLevel": "low"}}}) ; "minimal_snaps_up_to_low_on_level_model")]
+    #[test_case(ThinkingConfig::Effort(High), "gemini-4-argon", ROOMY_OUTPUT, json!({"generationConfig": {"thinkingConfig": {"includeThoughts": true, "thinkingLevel": "high"}}}) ; "high_level_model")]
+    #[test_case(ThinkingConfig::Effort(XHigh), "gemini-3.6-flash", ROOMY_OUTPUT, json!({"generationConfig": {"thinkingConfig": {"includeThoughts": true, "thinkingLevel": "high"}}}) ; "xhigh_snaps_down_to_high_on_gemini_3")]
+    #[test_case(ThinkingConfig::Budget(32768), "gemini-pro-latest", ROOMY_OUTPUT, json!({"generationConfig": {"thinkingConfig": {"includeThoughts": true, "thinkingLevel": "high"}}}) ; "budget_maps_to_level_on_latest_alias")]
     fn thinking_apply_google_thinking(
         config: ThinkingConfig,
+        model_id: &str,
         max_output_tokens: Option<u32>,
         expected: Value,
     ) {
         let mut body = json!({});
         let model = crate::model::Model {
             max_output_tokens,
-            ..thinking_model("gemini-2.5-pro")
+            ..thinking_model(model_id)
         };
         config.apply_google_thinking(&mut body, &model, GOOGLE_CAP);
         assert_eq!(body, expected);

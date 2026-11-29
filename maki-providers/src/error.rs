@@ -133,6 +133,8 @@ pub enum AgentError {
     StreamTruncated,
     #[error("compaction returned no summary")]
     EmptySummary,
+    #[error("cache drift: {reason}")]
+    CacheDrift { reason: String },
 }
 
 impl AgentError {
@@ -178,6 +180,7 @@ impl AgentError {
             | Self::Json(_)
             | Self::Cancelled
             | Self::EmptySummary
+            | Self::CacheDrift { .. }
             | Self::HttpRequest(_) => None,
         }
     }
@@ -389,6 +392,7 @@ impl AgentError {
             Self::Channel => "internal error, try again".into(),
             Self::Cancelled => "cancelled".into(),
             Self::EmptySummary => "compaction returned no summary, history kept as is".into(),
+            Self::CacheDrift { reason } => format!("prompt cache drift: {reason}"),
         }
     }
 
@@ -399,16 +403,12 @@ impl AgentError {
             .get("retry-after")
             .and_then(|v| v.to_str().ok())
             .and_then(parse_retry_after);
-        let content_type = crate::providers::content_type_header(&response);
+        let head = crate::providers::response_head(&response);
         let message = response
             .text()
             .await
             .unwrap_or_else(|_| "unable to read error body".into());
-        crate::providers::log_api_response(
-            status,
-            content_type.as_deref(),
-            Some(message.as_bytes()),
-        );
+        crate::providers::log_api_response(status, head, Some(message.as_bytes()));
         Self::Api {
             status,
             message,

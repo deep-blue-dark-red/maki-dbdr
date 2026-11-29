@@ -515,6 +515,7 @@ impl Manager {
             Want::Ref => false,
         };
         if !have {
+            maki_storage::net_log::log_remote("git_fetch", &spec.src);
             git::run(git::fetch_args(hooks), work.clone()).await?;
         }
         Ok(work)
@@ -571,6 +572,7 @@ impl Manager {
         // A blobless clone is much smaller, but an older server refuses the
         // filter outright, so fall back to a full clone rather than failing.
         clear();
+        maki_storage::net_log::log_remote("git_clone", src);
         match git::run(
             git::clone_args(hooks, src, work, true),
             parent.to_path_buf(),
@@ -580,6 +582,7 @@ impl Manager {
             Ok(_) => Ok(()),
             Err(_) => {
                 clear();
+                maki_storage::net_log::log_remote("git_clone_full", src);
                 git::run(
                     git::clone_args(hooks, src, work, false),
                     parent.to_path_buf(),

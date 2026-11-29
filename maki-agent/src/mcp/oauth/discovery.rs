@@ -231,6 +231,7 @@ async fn fetch_json<T: serde::de::DeserializeOwned>(
         .body(())
         .map_err(|e| OAuthError::Other(e.to_string()))?;
 
+    maki_storage::net_log::log_http_request("mcp_oauth_discovery", &req);
     let mut response = client
         .send_async(req)
         .await

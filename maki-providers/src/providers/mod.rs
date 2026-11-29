@@ -8,10 +8,12 @@ use std::time::{Duration, Instant, SystemTime};
 use futures_lite::StreamExt;
 use futures_lite::io::{AsyncBufRead, AsyncRead};
 use isahc::config::{Configurable, VersionNegotiation};
+use isahc::http::HeaderMap;
 use isahc::http::request::Builder;
+use isahc::{AsyncBody, HttpClient, Request, Response, ResponseExt};
 use serde::Deserialize;
 use serde_json::Value;
-use tracing::{debug, warn};
+use tracing::{Instrument, debug, warn};
 
 use maki_storage::StateDir;
 use maki_storage::auth::{OAuthTokens, load_tokens, lock_tokens, save_tokens};
@@ -19,6 +21,7 @@ use maki_storage::session_span::current_session;
 use maki_storage::sessions::wire_logs_dir;
 
 use crate::AgentError;
+use crate::cache_guard::{self, CacheProfile};
 use crate::model::ModelInfo;
 use crate::retry::RetryPolicy;
 use crate::wire_log;
@@ -47,6 +50,10 @@ pub(crate) mod tensorx;
 pub(crate) mod xai;
 pub(crate) mod zai;
 
+/// Target of the span every provider request is sent in. A subscriber that
+/// wants curl's debug events for those requests must keep it enabled.
+pub const WIRE_TARGET: &str = "maki::wire";
+const WIRE_SPAN: &str = "wire";
 const LOW_SPEED_BYTES_PER_SEC: u32 = 1;
 const UNMAPPED_SSE_ERROR_STATUS: u16 = 400;
 const EMPTY_SSE_ERROR_MESSAGE: &str = "provider sent an error frame with no detail";
@@ -483,8 +490,11 @@ pub(crate) fn http_client(timeouts: Timeouts) -> Result<isahc::HttpClient, Agent
 /// unavailable or the request runs outside a session span. The wire-logs dir
 /// is resolved once per process.
 fn api_log_path() -> Option<std::path::PathBuf> {
+    session_log_path(&current_session()?)
+}
+
+fn session_log_path(session_id: &str) -> Option<std::path::PathBuf> {
     static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
-    let session_id = current_session()?;
     let dir = DIR
         .get_or_init(|| {
             let dir = wire_logs_dir(&StateDir::resolve().ok()?);
@@ -506,48 +516,132 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// Log one request body. `array_key` names the messages array ("messages",
-/// "contents", ...) so unchanged messages intern to references in the log.
-/// Callers pass the bytes they are about to send — no re-serialization.
-pub(crate) fn log_api_request(uri: &str, json_body: &[u8], body: &Value, array_key: &str) {
-    if !wire_log_enabled() {
-        return;
-    }
-    let Some(path) = api_log_path() else {
-        return;
-    };
-    let fragments = wire_log::fragment_body(body, array_key);
-    wire_log::log_request(&path, now_ms(), uri, json_body, fragments);
+fn wire_headers(headers: &HeaderMap) -> wire_log::Headers {
+    headers
+        .iter()
+        .map(|(name, value)| (name.as_str().to_owned(), value.as_bytes().to_vec()))
+        .collect()
 }
 
-/// Log a completed response body (streamed bytes captured by [`TeeBody`], an
-/// error body, or a non-streamed payload). `None` body (logging off) costs
-/// one relaxed load.
-pub(crate) fn log_api_response(status: u16, content_type: Option<&str>, body: Option<&[u8]>) {
+#[derive(Clone, Copy)]
+struct WireTransferId(u64);
+
+/// Log one request as it is handed to the HTTP client: method, URI, headers
+/// and body. `array_key` names the messages array ("messages", "contents",
+/// ...) so unchanged messages intern to references in the log.
+fn log_api_request(
+    request: &Request<Vec<u8>>,
+    body: &Value,
+    array_key: &str,
+    transfer: Option<u64>,
+) {
     if !wire_log_enabled() {
         return;
     }
-    let Some(body) = body else {
-        return;
-    };
     let Some(path) = api_log_path() else {
         return;
     };
-    wire_log::log_response(
+    let head = wire_log::RequestHead {
+        transfer,
+        method: request.method().as_str().to_owned(),
+        headers: wire_headers(request.headers()),
+    };
+    let fragments = wire_log::fragment_body(body, array_key);
+    wire_log::log_request(
         &path,
         now_ms(),
-        status,
-        content_type.unwrap_or_default(),
-        body,
+        &request.uri().to_string(),
+        &head,
+        request.body(),
+        fragments,
     );
 }
 
-pub(crate) fn content_type_header(response: &isahc::Response<isahc::AsyncBody>) -> Option<String> {
-    response
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned)
+/// Check `request` for outbound cache drift, log it, and send it inside a
+/// [`WIRE_TARGET`] span, which is what marks curl's debug events for it as
+/// belonging in the session's wire log.
+pub(crate) async fn send_api_request(
+    client: &HttpClient,
+    request: Request<Vec<u8>>,
+    body: &Value,
+    profile: &CacheProfile,
+) -> Result<Response<AsyncBody>, AgentError> {
+    if let Some(session_id) = current_session() {
+        let uri = request.uri().to_string();
+        match cache_guard::inspect(&session_id, &uri, request.headers(), body, profile) {
+            Ok(Some(drift)) => {
+                warn!(
+                    session_id = %session_id,
+                    uri = %uri,
+                    reasons = %drift.summary(),
+                    "outbound prompt cache drift detected"
+                );
+            }
+            Ok(None) => {}
+            Err(drift) => {
+                let reason = drift.summary();
+                warn!(
+                    session_id = %session_id,
+                    uri = %uri,
+                    reasons = %reason,
+                    "aborted outbound request: guaranteed prompt cache miss"
+                );
+                return Err(AgentError::CacheDrift { reason });
+            }
+        }
+    }
+    maki_storage::net_log::log_http_request("provider_api_request", &request);
+    let wire_span = tracing::error_span!(target: WIRE_TARGET, WIRE_SPAN);
+    let transfer = wire_span.id().map(|id| id.into_u64());
+    log_api_request(&request, body, profile.array_key, transfer);
+    let mut response = client.send_async(request).instrument(wire_span).await?;
+    if let Some(id) = transfer {
+        response.extensions_mut().insert(WireTransferId(id));
+    }
+    Ok(response)
+}
+
+/// Append one curl debug event (as isahc reports it on `target`) to a
+/// session's wire log. `transfer` identifies the request it belongs to.
+pub fn log_curl_event(session_id: &str, transfer: u64, target: &str, message: &str) {
+    if !wire_log_enabled() {
+        return;
+    }
+    let Some(event) = wire_log::WireEvent::from_curl(target, message) else {
+        return;
+    };
+    let Some(path) = session_log_path(session_id) else {
+        return;
+    };
+    wire_log::log_wire(&path, now_ms(), transfer, &event);
+}
+
+/// The connection a response arrived on and its headers, taken before the
+/// body is consumed. `None` when wire logging is off.
+pub(crate) fn response_head(response: &Response<AsyncBody>) -> Option<wire_log::ResponseHead> {
+    wire_log_enabled().then(|| wire_log::ResponseHead {
+        transfer: response.extensions().get::<WireTransferId>().map(|t| t.0),
+        remote_addr: response.remote_addr(),
+        local_addr: response.local_addr(),
+        version: format!("{:?}", response.version()),
+        headers: wire_headers(response.headers()),
+    })
+}
+
+/// Log a completed response (streamed bytes captured by [`TeeBody`], an error
+/// body, or a non-streamed payload) under the head from [`response_head`].
+pub(crate) fn log_api_response(
+    status: u16,
+    head: Option<wire_log::ResponseHead>,
+    body: Option<&[u8]>,
+) {
+    let (Some(head), Some(body)) = (head, body) else {
+        return;
+    };
+    let Some(path) = api_log_path() else {
+        return;
+    };
+    wire_log::log_response(&path, now_ms(), status, &head, body);
 }
 
 /// Response-body tee: forwards every byte to the parser and, when wire logging
@@ -593,7 +687,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for TeeBody<R> {
 macro_rules! sse_captured {
     ($response:expr, $event_tx:expr, $timeout:expr, $parse:expr) => {{
         let status = $response.status().as_u16();
-        let content_type = crate::providers::content_type_header(&$response);
+        let head = crate::providers::response_head(&$response);
         let mut tee = crate::providers::TeeBody::new($response.into_body());
         let result = $parse(
             futures_lite::io::BufReader::new(&mut tee),
@@ -601,11 +695,7 @@ macro_rules! sse_captured {
             $timeout,
         )
         .await;
-        crate::providers::log_api_response(
-            status,
-            content_type.as_deref(),
-            tee.into_capture().as_deref(),
-        );
+        crate::providers::log_api_response(status, head, tee.into_capture().as_deref());
         result
     }};
 }

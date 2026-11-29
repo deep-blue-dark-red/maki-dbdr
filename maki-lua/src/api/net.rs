@@ -358,6 +358,7 @@ async fn send_with_retries(
                 &params.headers,
                 params.body.clone(),
             )?;
+            maki_storage::net_log::log_http_request("lua_net", &req);
             match client.send_async(req).await {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
@@ -376,6 +377,7 @@ async fn send_with_retries(
                             &params.headers,
                             params.body.clone(),
                         )?;
+                        maki_storage::net_log::log_http_request("lua_net_cf_fallback", &req);
                         match client.send_async(req).await {
                             Ok(resp) => break 'retry Ok(resp),
                             Err(e) => last_err = format!("request failed: {e}"),

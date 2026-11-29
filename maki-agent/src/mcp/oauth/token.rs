@@ -71,6 +71,7 @@ async fn token_request(
         .body(body.into_bytes())
         .map_err(|e| OAuthError::Other(e.to_string()))?;
 
+    maki_storage::net_log::log_http_request("mcp_oauth_token", &req);
     let mut response = client
         .send_async(req)
         .await

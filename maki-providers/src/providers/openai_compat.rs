@@ -102,6 +102,7 @@ impl OpenAiCompatProvider {
                     .header("user-agent", super::user_agent()),
             )
             .body(())?;
+        maki_storage::net_log::log_http_request("provider_http_get", &request);
         let mut response = self.client.send_async(request).await?;
         if response.status().as_u16() != 200 {
             return Err(AgentError::from_response(response).await);
@@ -126,6 +127,7 @@ impl OpenAiCompatProvider {
         let request = builder
             .header("content-type", content_type)
             .body(body.to_vec())?;
+        maki_storage::net_log::log_http_request("provider_http_post", &request);
         let mut response = self.client.send_async(request).await?;
         if response.status().as_u16() != 200 {
             return Err(AgentError::from_response(response).await);
@@ -207,7 +209,6 @@ impl OpenAiCompatProvider {
             request = request.header(key, value);
         }
 
-        super::log_api_request(&url, &json_body, body, "messages");
         let request = request.body(json_body)?;
 
         debug!(
@@ -216,7 +217,13 @@ impl OpenAiCompatProvider {
             "sending API request"
         );
 
-        let response = self.client.send_async(request).await?;
+        let response = super::send_api_request(
+            &self.client,
+            request,
+            body,
+            &crate::cache_guard::OPENAI_CHAT,
+        )
+        .await?;
         let status = response.status().as_u16();
 
         if status == 200 {

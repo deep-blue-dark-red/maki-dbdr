@@ -8,6 +8,7 @@ mod resume;
 mod sdk_mode;
 mod setup;
 mod update;
+mod wire_trace;
 
 use std::time::Duration;
 

@@ -158,6 +158,14 @@ impl OtlpTransport {
         }
 
         let request = request.body(body.to_vec()).map_err(isahc::Error::from)?;
+        maki_storage::net_log::log_http_request(
+            if grpc {
+                "otlp_export_grpc"
+            } else {
+                "otlp_export_http"
+            },
+            &request,
+        );
         let mut response = self.client.send_async(request).await?;
 
         let status = response.status().as_u16();
