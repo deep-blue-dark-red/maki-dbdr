@@ -378,6 +378,11 @@ pub enum ConfigError {
          A .bak backup is left next to the file."
     )]
     RenamedToolsTable,
+    #[error(
+        "invalid config: agent.keep_cache_warm moved out of maki.setup; remove it and \
+         set keep_cache_warm in user.config or toggle it in /settings"
+    )]
+    MovedKeepCacheWarm,
     #[error("invalid config: provider.{field} contains invalid glob pattern `{pattern}`: {source}")]
     InvalidModelPattern {
         field: &'static str,
@@ -566,6 +571,9 @@ impl RawConfig {
     fn validate_plugin_tables(&self, packages: &[String]) -> Result<(), ConfigError> {
         if !self.tools.is_empty() {
             return Err(ConfigError::RenamedToolsTable);
+        }
+        if self.agent.keep_cache_warm.is_some() {
+            return Err(ConfigError::MovedKeepCacheWarm);
         }
         for &name in EDIT_SUB_TOOLS {
             if self.plugins.contains_key(name) {
@@ -794,6 +802,9 @@ pub struct AgentFileConfig {
     pub supervisor_exit_wait_secs: Option<u64>,
     pub supervisor_policy: Option<Vec<String>>,
     pub supervisor_checks: Option<Vec<String>>,
+    /// Moved to `user.config`; kept so old configs fail with a pointer to the
+    /// new home instead of a generic unknown-field error.
+    keep_cache_warm: Option<bool>,
 }
 
 impl AgentFileConfig {
@@ -820,7 +831,8 @@ impl AgentFileConfig {
             supervisor_max_notes,
             supervisor_exit_wait_secs,
             supervisor_policy,
-            supervisor_checks
+            supervisor_checks,
+            keep_cache_warm
         );
     }
 }
@@ -3027,6 +3039,15 @@ mod tests {
     fn notifications_reject_unknown_value() {
         let result: Result<RawConfig, _> = toml::from_str("[ui]\nnotifications = \"desktop\"\n");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn keep_cache_warm_in_agent_points_to_its_new_home() {
+        let raw: RawConfig = toml::from_str("[agent]\nkeep_cache_warm = false\n").unwrap();
+        assert!(matches!(
+            raw.into_config(false, &[]),
+            Err(ConfigError::MovedKeepCacheWarm)
+        ));
     }
 
     #[test]
