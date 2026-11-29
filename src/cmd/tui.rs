@@ -10,7 +10,7 @@ use color_eyre::eyre::Context;
 
 use maki_agent::command::{self, CustomCommand};
 use maki_agent::tools::ToolRegistry;
-use maki_config::project::{self, ProjectDecision, TrustAnswer, TrustMode, policy_grant};
+use maki_config::project::{self, ProjectDecision, TrustMode};
 use maki_config::{Config, ProjectConfig, load_env_files, load_permissions};
 use maki_lua::{InitFiles, Interaction, PackPlan, PackReport, PluginHost};
 use maki_providers::model::Model;
@@ -324,46 +324,41 @@ pub fn run(mut cli: Cli) -> Result<()> {
     // Every mode settles the question here, so a policy grant reaches `-p` and
     // the SDK exactly as it reaches the UI; only the card is TUI-only.
     let can_ask = !headless && io::stdin().is_terminal() && io::stderr().is_terminal();
-    // Declared before the early returns so a policy grant can name its pattern
-    // in the UI's first frame. A headless run returns before the UI exists and
-    // drops it; its grant is already visible through `maki trust list`.
-    let mut notice = None;
-    // `unanswered` rather than `question`: a recorded `Never` is an answer, and
-    // neither the card nor the policy may overturn one.
-    let answer = trust.state.unanswered().and_then(|question| {
-        policy_grant(question, &stack.config.trust)
-            .map(|pattern| {
-                notice = Some(format!("{POLICY_GRANT_NOTICE} {pattern}"));
-                TrustAnswer::Trust
-            })
-            // `prompt = false` silences the card only: a `paths` match is an
-            // answer given in advance, not a prompt.
-            .or_else(|| {
-                (can_ask && stack.config.trust.prompt).then(|| maki_ui::ask_trust(question))
-            })
-    });
-    match answer {
-        Some(answer) => {
-            let was_trusted = trust.project_config.is_trusted();
-            trust = project::apply_answer(&storage, trust, answer);
-            if should_load_project_env(was_trusted, trust.project_config.is_trusted()) {
-                // The untrusted build's warnings describe a config this run no
-                // longer uses, and `build_stack` reports `trust.warning` itself.
-                (stack, startup_warnings, _) = rebuild(
-                    &launch,
-                    stack,
-                    &mut teardown,
-                    &trust,
-                    was_trusted,
-                    None,
-                    None,
-                )?;
-            } else {
-                startup_warnings.extend(trust.warning.clone());
-            }
+    let was_trusted = trust.project_config.is_trusted();
+    let (resolved, matched) = project::apply_policy(&storage, trust, &stack.config.trust);
+    trust = resolved;
+    let mut notice = matched.map(|pattern| format!("{POLICY_GRANT_NOTICE} {pattern}"));
+    let answered = if notice.is_some() {
+        true
+    } else if let Some(question) = trust.state.unanswered()
+        && can_ask
+        && stack.config.trust.prompt
+    {
+        let answer = maki_ui::ask_trust(question);
+        trust = project::apply_answer(&storage, trust, answer);
+        true
+    } else {
+        false
+    };
+    if answered {
+        if should_load_project_env(was_trusted, trust.project_config.is_trusted()) {
+            // The untrusted build's warnings describe a config this run no
+            // longer uses, and `build_stack` reports `trust.warning` itself.
+            (stack, startup_warnings, _) = rebuild(
+                &launch,
+                stack,
+                &mut teardown,
+                &trust,
+                was_trusted,
+                None,
+                None,
+            )?;
+        } else {
+            startup_warnings.extend(trust.warning.clone());
         }
+    } else {
         // A run that cannot ask says so instead of silently dropping the files.
-        None => startup_warnings.extend(trust.state.restricted_warning()),
+        startup_warnings.extend(trust.state.restricted_warning());
     }
 
     setup::init_logging(&stack.config);

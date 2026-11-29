@@ -130,122 +130,46 @@ fn advertised_tool_names(tools: &Value, mcp: Option<&McpSession>) -> Vec<String>
 }
 
 pub fn spawn(params: HeadlessParams) -> (HeadlessHandle, SessionEvents) {
-    let working_dir = params.initial_wd.to_string_lossy().into_owned();
-    let mode = AgentMode::Build;
-    let AgentSetup {
-        vars,
-        instructions,
-        tools,
-    } = setup(
-        &params.model,
-        &params.config,
-        &params.excluded_tools,
-        params.defaults.workflow,
-        params.mcp_handle.as_ref(),
+    let cwd = params.initial_wd.to_string_lossy().into_owned();
+    let input = AgentInput::from_defaults(
+        params.prompt,
+        AgentMode::Build,
+        params.images,
+        params.defaults,
+        InputSource::Headless,
     );
-
-    let system = agent::build_system_prompt(
-        &vars,
-        &mode,
-        &instructions.text,
-        &params.prompt_slots,
-        &params.model,
-    );
-
-    let mcp = params
-        .mcp_handle
-        .clone()
-        .map(|h| McpSession::new(h, &params.resumed.history));
-    let tool_names = advertised_tool_names(tools.definitions(), mcp.as_ref());
-
-    let (guard, events) = event_stream();
-    let event_tx = guard.sender(0);
-
-    let session_ref = params.resumed.id.clone();
-    let mailbox = SessionMailbox::register(session_ref.id());
-    let run_session_ref = session_ref.clone();
-    let defaults = params.defaults;
-    let working_dir_path = params.initial_wd.clone();
-    let task_working_dir = working_dir.clone();
-    let task = smol::spawn(run_session(
-        session_span(session_ref.as_str()),
-        guard,
-        params.mcp_handle.clone(),
-        async move {
-            let mut model = params.model;
-            let Some(provider) = connect(&mut model, params.timeouts, &event_tx).await else {
-                return;
-            };
-            let mut track = SessionTrack::open(
-                params.resumed,
-                params.claim,
-                params.storage,
-                &task_working_dir,
-            );
-
-            let error_tx = event_tx.clone();
-            // Outlives `agent`, so dropping it writes the transcript once the agent
-            // that produced it is gone, without this body saying so.
-            let mut turn = track.turn(model.spec());
-            // The turn's own map, so every session it opened can be ended with it
-            // below: there is no pane out here to steer one, and a session that
-            // outlived the prompt would keep the run streaming after its `Done`.
-            let subagent_cancels = Arc::new(CancelMap::new());
-            let mut agent = Agent::new(
-                AgentParams {
-                    provider,
-                    model: model.clone(),
-                    config: params.config,
-                    tool_output_lines: ToolOutputLines::default(),
-                    permissions: Arc::new(PermissionManager::new(
-                        params.permissions_config,
-                        working_dir_path,
-                        params.project_config,
-                        params.plugin_rules,
-                    )),
-                    session_id: Some(run_session_ref),
-                    task_id: None,
-                    mailbox: Some(mailbox),
-                    timeouts: params.timeouts,
-                    file_access: FileAccess::fresh(),
-                    prompt_slots: Arc::new(params.prompt_slots),
-                    subagent_cancels: Arc::clone(&subagent_cancels),
-                    ledger: Arc::new(RunLedger::default()),
-                    registry: Arc::clone(ToolRegistry::global_arc()),
-                    audience: ToolAudience::MAIN,
-                    model_policy: Arc::clone(&params.model_policy),
-                },
-                turn.run_params(system, event_tx, tools),
-            )
-            .with_loaded_instructions(instructions.loaded)
-            .with_mcp(mcp);
-
-            let result = agent
-                .run(AgentInput::from_defaults(
-                    params.prompt,
-                    mode,
-                    params.images,
-                    defaults,
-                    InputSource::Headless,
-                ))
-                .await;
-            drop(agent);
-            subagent_cancels.release_all();
-
-            if let Err(e) = result {
-                error!(error = %e, "agent error");
-                let _ = error_tx.send(AgentEvent::Error {
-                    message: e.user_message(),
-                });
-            }
+    let (handle, events) = spawn_inner(
+        InteractiveParams {
+            model: params.model,
+            config: params.config,
+            permissions_config: params.permissions_config,
+            timeouts: params.timeouts,
+            prompt_slots: Arc::new(params.prompt_slots),
+            excluded_tools: params.excluded_tools,
+            mcp_handle: params.mcp_handle,
+            initial_wd: params.initial_wd,
+            resumed: params.resumed,
+            claim: params.claim,
+            storage: params.storage,
+            yolo: false,
+            system_prompt_override: None,
+            append_system_prompt: None,
+            defaults: params.defaults,
+            model_policy: params.model_policy,
+            plugin_rules: params.plugin_rules,
+            project_config: params.project_config,
+            local_tools: LocalTools::default(),
         },
-    ));
+        false,
+    );
+    let _ = handle.input_tx.send(input);
+    // Dropping `input_tx` ends the interactive loop right after this single prompt.
     (
         HeadlessHandle {
-            tool_names,
-            session_id: session_ref,
-            cwd: working_dir,
-            task,
+            tool_names: handle.tool_names,
+            session_id: handle.session_id,
+            cwd,
+            task: handle.task,
         },
         events,
     )
@@ -291,6 +215,10 @@ pub struct InteractiveHandle {
 }
 
 pub fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle, SessionEvents) {
+    spawn_inner(params, true)
+}
+
+fn spawn_inner(params: InteractiveParams, interactive: bool) -> (InteractiveHandle, SessionEvents) {
     let AgentSetup {
         vars,
         instructions,
@@ -437,10 +365,12 @@ pub fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle, Sessi
                     turn.run_params(system, event_tx, tools.clone()),
                 )
                 .with_loaded_instructions(instructions.loaded.clone())
-                .with_user_response_rx(Arc::clone(&answer_rx))
                 .with_cancel(cancel)
                 .with_local_tools(Arc::clone(&params.local_tools))
                 .with_mcp(mcp.clone());
+                if interactive {
+                    agent = agent.with_user_response_rx(Arc::clone(&answer_rx));
+                }
 
                 let result = agent.run(input).await;
                 drop(agent);

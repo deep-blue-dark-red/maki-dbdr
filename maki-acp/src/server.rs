@@ -27,7 +27,7 @@ use maki_agent::{
     AgentInput, AgentMode, Envelope, ImageMediaType, ImageSource, InputSource, SessionEndReason,
     SessionEvents,
 };
-use maki_config::project::{self, TrustAnswer, TrustMode, policy_grant};
+use maki_config::project::{self, TrustMode};
 use maki_config::{MAX_SERVER_NAME_LEN, ModelPolicy, ProjectConfig, SessionDefaults, TrustConfig};
 use maki_providers::model::Model;
 use maki_providers::provider::{available_model_specs, fetch_all_models};
@@ -662,19 +662,10 @@ fn trusted_project_config(
     mode: TrustMode,
     policy: &TrustConfig,
 ) -> ProjectConfig {
-    let mut decision = project::resolve(storage, cwd, mode);
-    let matched = decision
-        .state
-        .unanswered()
-        .and_then(|question| policy_grant(question, policy));
+    let decision = project::resolve(storage, cwd, mode);
+    let (decision, matched) = project::apply_policy(storage, decision, policy);
     if let Some(pattern) = matched {
-        // ACP has no card, so policy is the only yes a cwd with no stored
-        // decision can get. Recorded like any other yes so `maki trust list`
-        // shows what this server trusted on the client's behalf. `unanswered`
-        // and not `question`: a recorded `Never` is a stored decision, and
-        // granting over it would wipe the rejection out of the store.
         info!(%pattern, cwd = %cwd.display(), "ACP folder trusted by trust.paths policy");
-        decision = project::apply_answer(storage, decision, TrustAnswer::Trust);
     }
     // ACP never asks, so the restriction notice is part of what it reports.
     for warning in decision.notices() {

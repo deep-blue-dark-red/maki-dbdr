@@ -456,6 +456,27 @@ pub fn policy_grant<'policy>(
     policy.matched_pattern(question.folder.path())
 }
 
+/// Applies `trust.paths` policy to an unanswered folder-trust decision,
+/// recording the grant when matched. Returns `(decision, matched_pattern)`.
+pub fn apply_policy(
+    storage: &StateDir,
+    decision: ProjectDecision,
+    policy: &TrustConfig,
+) -> (ProjectDecision, Option<String>) {
+    let matched = decision
+        .state
+        .unanswered()
+        .and_then(|question| policy_grant(question, policy))
+        .map(str::to_owned);
+    match matched {
+        Some(pattern) => (
+            apply_answer(storage, decision, TrustAnswer::Trust),
+            Some(pattern),
+        ),
+        None => (decision, None),
+    }
+}
+
 /// Records a permanent no. The counterpart to [`grant`]; "not now" records
 /// nothing and so goes through neither.
 pub fn deny(storage: &StateDir, question: &TrustQuestion) -> Result<(), String> {
