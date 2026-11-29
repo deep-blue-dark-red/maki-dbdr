@@ -508,17 +508,30 @@ pub struct CallRecord {
 const UNKNOWN_TOOL: &str = "unknown";
 
 impl ToolDoneEvent {
-    pub fn error(id: String, message: impl Into<String>) -> Self {
+    pub fn plain(
+        id: String,
+        tool: impl Into<Arc<str>>,
+        message: impl Into<String>,
+        is_error: bool,
+    ) -> Self {
         let message: String = message.into();
         Self {
             id,
-            tool: Arc::from(UNKNOWN_TOOL),
+            tool: tool.into(),
             output: Arc::new(ToolOutput::Plain(message.into())),
-            is_error: true,
+            is_error,
             annotation: None,
             written_path: None,
             call: None,
         }
+    }
+
+    pub fn err(id: String, tool: impl Into<Arc<str>>, message: impl Into<String>) -> Self {
+        Self::plain(id, tool, message, true)
+    }
+
+    pub fn error(id: String, message: impl Into<String>) -> Self {
+        Self::err(id, UNKNOWN_TOOL, message)
     }
 
     pub fn written_path(&self) -> Option<&str> {

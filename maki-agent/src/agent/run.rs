@@ -15,13 +15,14 @@ use maki_providers::{
     Role, StopReason, StreamResponse, estimate_prompt_tokens,
 };
 
-use super::compaction::{self, CompactReason, CompactSteer};
+use super::compaction::{self, CompactReason, CompactSteer, SummaryTarget};
 use super::history::{History, sanitize_cancelled_history};
 use super::hook::{AgentHooks, AgentSlot};
 use super::instructions::{CallInstructions, LoadedInstructions};
 use super::streaming::{StreamError, StreamRequest, stream_with_retry};
 use super::supervisor::{self, Note, Supervisor, Worker, WorkerLink};
 use super::tool_dispatch::{self, RecentCalls};
+use super::turn_state::{CACHE_MISS_DEVIANCE, CacheMissTracker, ToolCallRecord};
 use crate::RunLedger;
 use crate::cancel::{CancelMap, CancelToken};
 use crate::mcp::McpSession;
@@ -120,6 +121,14 @@ enum TurnOutcome {
     Done(DoneReason),
 }
 
+struct TurnMetrics {
+    id: usize,
+    is_cache_miss: bool,
+    duration_ms: u64,
+    ttfb_ms: Option<u64>,
+    api_error_count: u32,
+}
+
 /// What landed from the supervisor between two turns.
 enum Supervision {
     Quiet,
@@ -194,7 +203,7 @@ pub struct Agent<'h> {
     audience: ToolAudience,
     workflow: bool,
     local_tools: LocalTools,
-    turn_state: super::turn_state::TurnState,
+    cache_miss: CacheMissTracker,
     model_policy: Arc<ModelPolicy>,
     ledger: Arc<RunLedger>,
     model_sync: Option<(Arc<ArcSwap<ModelSlot>>, RunContextBuilder)>,
@@ -244,7 +253,7 @@ impl<'h> Agent<'h> {
             audience: params.audience,
             workflow: false,
             local_tools: LocalTools::default(),
-            turn_state: super::turn_state::TurnState::new(),
+            cache_miss: CacheMissTracker::new(),
             model_policy: params.model_policy,
             ledger: params.ledger,
             model_sync: None,
@@ -329,23 +338,13 @@ impl<'h> Agent<'h> {
             .map(|e| (e.message, e.images, e.preamble))
             .chain([(message, images, preamble)]);
         let mut prompt = None;
-        let rstring = self.config.rstring;
         for (message, images, preamble) in burst {
-            let kept = self
-                .filter_user_message(message, images.len(), source)
+            if let Some(text) = self
+                .ingest_user_message(message, images, preamble, source, Message::user_with_images)
                 .await?
-                .map(|text| {
-                    // After the hooks judged what the user typed, a pasted
-                    // log collapses like any other machine-generated bulk.
-                    let text = if rstring && text.len() > maki_rstring::MIN_BYTES {
-                        maki_rstring::compress_if_useful(text)
-                    } else {
-                        text
-                    };
-                    prompt = Some(text.clone());
-                    Message::user_with_images(text, images)
-                });
-            self.land_input(preamble, kept);
+            {
+                prompt = Some(text);
+            }
         }
         let Some(message) = prompt else {
             self.emit_done(DoneReason::Dropped)?;
@@ -505,11 +504,8 @@ impl<'h> Agent<'h> {
         }
         let system = request_system(&self.system, self.mcp.as_ref()).into_owned();
         let estimated_tokens = estimate_prompt_tokens(self.history.as_slice(), &system, &tools);
-        self.turn_state.record_prompt_estimate(
-            (self.num_turns + 1) as usize,
-            estimated_tokens,
-            || estimate_prompt_tokens(&[], &system, &tools),
-        );
+        self.cache_miss
+            .seed_overhead(|| estimate_prompt_tokens(&[], &system, &tools));
 
         let _ = self.event_tx.send(AgentEvent::PromptProgress {
             processed: 0,
@@ -517,16 +513,10 @@ impl<'h> Agent<'h> {
             cache: 0,
         });
 
+        let turn_started = Instant::now();
         let mut first_byte_at = None;
         let mut api_error_count = 0u32;
-        let is_main = self.audience.contains(ToolAudience::MAIN);
-        let record_guard = is_main
-            .then(|| {
-                self.session_id
-                    .as_ref()
-                    .map(|s| cache_guard::record(s.as_str()))
-            })
-            .flatten();
+        let record_guard = self.main_session_id().map(cache_guard::record);
         let stream_result = stream_with_retry(
             StreamRequest {
                 provider: &*self.provider,
@@ -587,21 +577,10 @@ impl<'h> Agent<'h> {
         self.num_turns += 1;
 
         let turn_idx = self.num_turns as usize;
-        if let Some(at) = first_byte_at {
-            self.turn_state.record_first_byte(turn_idx, at);
-        }
-        self.turn_state.record_api_errors(turn_idx, api_error_count);
-        let outbound_drift = is_main
-            .then(|| {
-                self.session_id
-                    .as_ref()
-                    .and_then(|s| cache_guard::take_last_drift(s.as_str()))
-            })
-            .flatten();
-        if let Some(expected) = self
-            .turn_state
-            .record_prompt_usage(turn_idx, &response.usage)
-        {
+        let outbound_drift = self
+            .main_session_id()
+            .and_then(cache_guard::take_last_drift);
+        let is_cache_miss = if let Some(expected) = self.cache_miss.record_usage(&response.usage) {
             let actual = response.usage.cache_read;
             let drift = outbound_drift.as_ref().map(CacheDrift::summary);
             warn!(
@@ -612,9 +591,12 @@ impl<'h> Agent<'h> {
                 drift = ?drift,
                 "cache miss detected (expected - actual >= {}); \
                  history may have changed or the cache expired (>5 min)",
-                super::turn_state::CACHE_MISS_DEVIANCE
+                CACHE_MISS_DEVIANCE
             );
-        }
+            true
+        } else {
+            false
+        };
         if let Some(drift) = outbound_drift
             && drift.reasons.contains(&DriftReason::MissingCacheControl)
         {
@@ -642,17 +624,16 @@ impl<'h> Agent<'h> {
         // The gauge already took the provider's own count inside the stream.
         let cost = self.model.billed_cost(&response.usage, self.opts.fast);
         let list_cost = self.model.list_cost(&response.usage, self.opts.fast);
-        self.turn_state.record_response(
-            turn_idx,
-            response.usage.cache_read,
-            response.usage.cache_creation,
-            response.usage.output,
-            cost,
-        );
-        self.turn_state.record_turn_complete(turn_idx);
         self.ledger.add(response.usage, cost, list_cost);
 
-        self.emit_turn_complete(&response, cost, &self.turn_state.turns[turn_idx])?;
+        let metrics = TurnMetrics {
+            id: turn_idx,
+            is_cache_miss,
+            duration_ms: turn_started.elapsed().as_millis() as u64,
+            ttfb_ms: first_byte_at.map(|at| at.duration_since(turn_started).as_millis() as u64),
+            api_error_count,
+        };
+        self.emit_turn_complete(&response, cost, metrics)?;
 
         if has_tools {
             let history_len_before = self.history.len();
@@ -671,14 +652,7 @@ impl<'h> Agent<'h> {
             // zero counts) so every turn terminates with the same event the
             // UI appends its per-turn stats line on — keeping disk writes to
             // one cheap append per turn.
-            let _ = self.event_tx.send(AgentEvent::TurnToolsDone {
-                turn_id: turn_idx,
-                tool_call_count: 0,
-                tool_error_count: 0,
-                tool_duration_ms: 0,
-                tool_calls: Vec::new(),
-                reuse: self.reuse(),
-            });
+            self.emit_turn_tools_done(turn_idx, Vec::new());
 
             if has_text && stop_reason == Some(StopReason::MaxTokens) && self.continue_truncated() {
                 return Ok(TurnOutcome::Continue);
@@ -978,11 +952,48 @@ impl<'h> Agent<'h> {
         }
     }
 
+    fn main_session_id(&self) -> Option<&str> {
+        self.audience
+            .contains(ToolAudience::MAIN)
+            .then(|| self.session_id.as_ref().map(SessionRef::as_str))
+            .flatten()
+    }
+
+    /// Runs input hooks + optional `rstring` compression on one user message
+    /// and lands it (with any preamble) into history. Returns the kept text.
+    async fn ingest_user_message(
+        &mut self,
+        message: String,
+        images: Vec<ImageSource>,
+        preamble: Vec<Message>,
+        source: InputSource,
+        wrap: fn(String, Vec<ImageSource>) -> Message,
+    ) -> Result<Option<String>, AgentError> {
+        let rstring = self.config.rstring;
+        let mut kept_text = None;
+        let kept = self
+            .filter_user_message(message, images.len(), source)
+            .await?
+            .map(|text| {
+                // After the hooks judged what the user typed, a pasted
+                // log collapses like any other machine-generated bulk.
+                let text = if rstring && text.len() > maki_rstring::MIN_BYTES {
+                    maki_rstring::compress_if_useful(text)
+                } else {
+                    text
+                };
+                kept_text = Some(text.clone());
+                wrap(text, images)
+            });
+        self.land_input(preamble, kept);
+        Ok(kept_text)
+    }
+
     fn emit_turn_complete(
         &self,
         response: &StreamResponse,
         cost: Option<f64>,
-        turn: &super::turn_state::Turn,
+        metrics: TurnMetrics,
     ) -> Result<(), AgentError> {
         self.event_tx
             .send(AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
@@ -995,13 +1006,27 @@ impl<'h> Agent<'h> {
                     .subsidised_list_cost(&response.usage, self.opts.fast),
                 context_size: Some(self.gauge.size()),
                 context_window: self.model.context_window,
-                cache_miss: turn.is_cache_miss,
+                cache_miss: metrics.is_cache_miss,
                 upstream: response.upstream.clone(),
-                turn_id: turn.id,
-                duration_ms: turn.duration.map(|d| d.as_millis() as u64),
-                ttfb_ms: turn.ttfb().map(|d| d.as_millis() as u64),
-                api_error_count: turn.api_error_count,
+                turn_id: metrics.id,
+                duration_ms: Some(metrics.duration_ms),
+                ttfb_ms: metrics.ttfb_ms,
+                api_error_count: metrics.api_error_count,
             })))
+    }
+
+    fn emit_turn_tools_done(&self, turn_id: usize, records: Vec<ToolCallRecord>) {
+        let tool_call_count = records.len();
+        let tool_error_count = records.iter().filter(|t| t.is_error).count();
+        let tool_duration_ms = records.iter().map(|t| t.duration_ms).sum();
+        let _ = self.event_tx.send(AgentEvent::TurnToolsDone {
+            turn_id,
+            tool_call_count,
+            tool_error_count,
+            tool_duration_ms,
+            tool_calls: records,
+            reuse: self.reuse(),
+        });
     }
 
     fn emit_done(&self, reason: DoneReason) -> Result<(), AgentError> {
@@ -1067,16 +1092,7 @@ impl<'h> Agent<'h> {
             strip_why,
         )
         .await?;
-        self.turn_state.record_tool_calls(turn_idx, records);
-        let turn = &self.turn_state.turns[turn_idx];
-        let _ = self.event_tx.send(AgentEvent::TurnToolsDone {
-            turn_id: turn.id,
-            tool_call_count: turn.tool_calls.len(),
-            tool_error_count: turn.tool_error_count(),
-            tool_duration_ms: turn.tool_duration().as_millis() as u64,
-            tool_calls: turn.tool_calls.clone(),
-            reuse: self.reuse(),
-        });
+        self.emit_turn_tools_done(turn_idx, records);
         Ok(())
     }
 
@@ -1190,25 +1206,28 @@ impl<'h> Agent<'h> {
             cancel: &self.cancel,
             context_size: context_size_before,
         };
+        let target = SummaryTarget {
+            provider: &*compact_provider,
+            model: &compact_model,
+            event_tx: &self.event_tx,
+            cancel: &self.cancel,
+            session_id: self.session_id.as_ref(),
+            retry: self.timeouts.retry,
+            target_tokens: None,
+        };
         let (compaction_usage, summary) = compaction::compact_history(
-            &*compact_provider,
-            &compact_model,
+            &target,
             self.history,
-            &self.event_tx,
             &hooks,
             &self.config,
             instructions,
             carry_len,
-            self.timeouts.retry,
-            None,
         )
         .await?;
-        // The summariser can be a different model, so price this with
-        // `compact_model` and not `self.model`. `list_cost` gates `fast`
-        // against whichever one it gets, and is the un-subsidised price the
-        // ledger wants either way.
-        let compact_cost = compact_model.billed_cost(&compaction_usage, self.opts.fast);
-        let compact_list_cost = compact_model.list_cost(&compaction_usage, self.opts.fast);
+        // Summarization always runs with `RequestOptions::default()` (`fast: false`),
+        // so bill it against `compact_model` without fast-mode pricing.
+        let compact_cost = compact_model.billed_cost(&compaction_usage, false);
+        let compact_list_cost = compact_model.list_cost(&compaction_usage, false);
         self.ledger
             .add(compaction_usage, compact_cost, compact_list_cost);
         // The measurement the gauge holds describes the transcript that was
@@ -1219,17 +1238,15 @@ impl<'h> Agent<'h> {
             request_tools(&self.tools, self.mcp.as_ref()).as_ref(),
         );
         self.last_request = None;
-        if self.audience.contains(ToolAudience::MAIN)
-            && let Some(sid) = &self.session_id
-        {
-            cache_guard::clear(sid.as_str());
+        if let Some(sid) = self.main_session_id() {
+            cache_guard::clear(sid);
         }
         let context_size_after = self.gauge.size();
         let carry_from = self.history.len().saturating_sub(carry_len);
         self.rollback_len = carry_from;
         self.carry_from = carry_from;
         self.event_tx.send(AgentEvent::CompactionDone {
-            context_size_before,
+            context_size_before: context_size_before.max(compaction_usage.total_input()),
             context_size_after,
             context_window: self.model.context_window,
             summary,
@@ -1244,20 +1261,20 @@ impl<'h> Agent<'h> {
             self.timeouts,
             &self.model_policy,
         );
-        let checkpoint_usage = compaction::checkpoint_history(
-            &*provider,
-            &model,
-            self.history,
-            &self.event_tx,
-            &self.cancel,
-            None,
-        )
-        .await?;
-        let fast = self.opts.clamped(&model).fast;
+        let target = SummaryTarget {
+            provider: &*provider,
+            model: &model,
+            event_tx: &self.event_tx,
+            cancel: &self.cancel,
+            session_id: self.session_id.as_ref(),
+            retry: self.timeouts.retry,
+            target_tokens: None,
+        };
+        let checkpoint_usage = compaction::checkpoint_history(&target, self.history).await?;
         self.ledger.add(
             checkpoint_usage,
-            model.billed_cost(&checkpoint_usage, fast),
-            model.list_cost(&checkpoint_usage, fast),
+            model.billed_cost(&checkpoint_usage, false),
+            model.list_cost(&checkpoint_usage, false),
         );
         Ok(())
     }
@@ -1282,17 +1299,21 @@ impl<'h> Agent<'h> {
                         images: input.images.clone(),
                     })?;
                     let kept = self
-                        .filter_user_message(input.message, input.images.len(), input.source)
+                        .ingest_user_message(
+                            input.message,
+                            input.images,
+                            input.preamble,
+                            input.source,
+                            interrupt_message,
+                        )
                         .await?;
-                    let message = kept.map(|text| interrupt_message(text, input.images));
-                    if message.is_some() {
+                    if kept.is_some() {
                         self.mode = input.mode;
                         // The user spoke, so `agent.stop` gets its full
                         // allowance back.
                         self.stop_continuations = 0;
                         kept_any = true;
                     }
-                    self.land_input(input.preamble, message);
                 }
                 Ok(kept_any)
             }

@@ -178,22 +178,31 @@ pub(super) fn continue_message(config: &AgentConfig, added: Option<&str>) -> Str
 /// Replaces `history` with a summary of itself, retrying on overflow by
 /// pruning what it sends.
 ///
+/// Transport & lifecycle knobs shared by compaction and checkpoint summaries.
+pub(super) struct SummaryTarget<'a> {
+    pub provider: &'a dyn maki_providers::provider::Provider,
+    pub model: &'a Model,
+    pub event_tx: &'a EventSender,
+    pub cancel: &'a CancelToken,
+    pub session_id: Option<&'a SessionRef>,
+    pub retry: RetryPolicy,
+    pub target_tokens: Option<usize>,
+}
+
+/// Replace `history` with a single-turn summary pair and return the summary's
+/// token usage plus its text.
+///
 /// The last `carry_len` messages are held out of the summary and re-appended
 /// after it, so input no turn has answered yet survives verbatim without ever
 /// leaving `history`. Anything less and the mirror would publish a transcript
 /// missing that input for the length of the summary request.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn compact_history(
-    provider: &dyn maki_providers::provider::Provider,
-    model: &Model,
+    target: &SummaryTarget<'_>,
     history: &mut History,
-    event_tx: &EventSender,
     hooks: &AgentHooks<'_>,
     config: &AgentConfig,
     instructions: Option<&str>,
     carry_len: usize,
-    retry: RetryPolicy,
-    target_tokens: Option<usize>,
 ) -> Result<(TokenUsage, String), AgentError> {
     let compact_start = std::time::Instant::now();
     let summarized = history.len().saturating_sub(carry_len);
@@ -203,24 +212,14 @@ pub(super) async fn compact_history(
     strip_thinking(&mut compaction_history);
     prepare_collapse(hooks, &mut compaction_history, RECENT_TOOL_RESULT_BUDGET).await;
     compaction_history.push(Message::user(summary_prompt(config, instructions)));
-    let response = summarize(
-        provider,
-        model,
-        compaction_history,
-        target_tokens,
-        event_tx,
-        hooks.cancel,
-        hooks.session_id,
-        retry,
-    )
-    .await?;
+    let response = summarize(target, compaction_history).await?;
     finish_compact(
         response,
         history,
         summarized,
-        event_tx,
+        target.event_tx,
         compact_start,
-        model,
+        target.model,
     )
 }
 
@@ -232,44 +231,37 @@ pub(super) async fn compact_history(
 /// never shrink an oversized result sitting in the protected tail. That gets
 /// collapsed first, and once there is nothing left to collapse the oldest round
 /// is dropped rather than resending the same request.
-#[allow(clippy::too_many_arguments)]
 async fn summarize(
-    provider: &dyn maki_providers::provider::Provider,
-    model: &Model,
+    target: &SummaryTarget<'_>,
     mut messages: Vec<Message>,
-    target_tokens: Option<usize>,
-    event_tx: &EventSender,
-    cancel: &CancelToken,
-    session_id: Option<&SessionRef>,
-    retry: RetryPolicy,
 ) -> Result<StreamResponse, AgentError> {
     let empty_tools = serde_json::json!([]);
     let max_attempts = 3;
     let mut last_error = None;
-    let system_prompt = summary_system_prompt(target_tokens);
+    let system_prompt = summary_system_prompt(target.target_tokens);
 
     for attempt in 0..max_attempts {
         let mut first_byte_at = None;
         let mut api_error_count = 0u32;
         match stream_with_retry(
             StreamRequest {
-                provider,
-                model,
+                provider: target.provider,
+                model: target.model,
                 messages: &messages,
                 system: &system_prompt,
                 tools: &empty_tools,
                 opts: RequestOptions::default(),
                 output_budget: SUMMARY_OUTPUT_BUDGET,
-                session_id,
-                retry,
+                session_id: target.session_id,
+                retry: target.retry,
             },
             // A stripped, collapsed rewrite of the transcript, far smaller than
             // it. Sizing this request as the session would trim the
             // summariser's budget by the weight of the messages it is deleting,
             // and its measurement describes a prompt the session never had.
             None,
-            event_tx,
-            cancel,
+            target.event_tx,
+            target.cancel,
             &mut first_byte_at,
             &mut api_error_count,
         )
@@ -397,17 +389,22 @@ pub async fn compact(
         event_tx.send(finished(TokenUsage::default(), size_before))?;
         return Ok(DoneReason::Compact);
     };
-    let (usage, summary) = match compact_history(
+    let target = SummaryTarget {
         provider,
         model,
-        history,
         event_tx,
+        cancel: hooks.cancel,
+        session_id: hooks.session_id,
+        retry,
+        target_tokens,
+    };
+    let (usage, summary) = match compact_history(
+        &target,
+        history,
         hooks,
         config,
         steer.instructions.as_deref(),
         0,
-        retry,
-        target_tokens,
     )
     .await
     {
@@ -491,15 +488,17 @@ pub async fn checkpoint(
     event_tx: &EventSender,
     target_tokens: Option<usize>,
 ) -> Result<(), AgentError> {
-    let usage = checkpoint_history(
+    let cancel = CancelToken::none();
+    let target = SummaryTarget {
         provider,
         model,
-        history,
         event_tx,
-        &CancelToken::none(),
+        cancel: &cancel,
+        session_id: None,
+        retry: RetryPolicy::default(),
         target_tokens,
-    )
-    .await?;
+    };
+    let usage = checkpoint_history(&target, history).await?;
 
     // A checkpoint is append-only, so nothing leaves the context: what the
     // summariser read plus what it appended is the size afterwards.
@@ -522,28 +521,16 @@ pub async fn checkpoint(
 /// Emits the labeling `CompactionStart` but not `Done`, so it is safe to call
 /// mid-run (unlike `checkpoint`).
 pub(super) async fn checkpoint_history(
-    provider: &dyn maki_providers::provider::Provider,
-    model: &Model,
+    target: &SummaryTarget<'_>,
     history: &mut History,
-    event_tx: &EventSender,
-    cancel: &CancelToken,
-    target_tokens: Option<usize>,
 ) -> Result<TokenUsage, AgentError> {
-    let _ = event_tx.send(AgentEvent::CompactionStart { checkpoint: true });
+    let _ = target
+        .event_tx
+        .send(AgentEvent::CompactionStart { checkpoint: true });
     let mut messages: Vec<Message> = history.as_slice().to_vec();
     remove_orphaned_tool_results(&mut messages);
     messages.push(Message::user(crate::prompt::CHECKPOINT_USER.to_string()));
-    let response = summarize(
-        provider,
-        model,
-        messages,
-        target_tokens,
-        event_tx,
-        cancel,
-        None,
-        RetryPolicy::default(),
-    )
-    .await?;
+    let response = summarize(target, messages).await?;
 
     history.push(Message::user(CHECKPOINT_INTRO.into()));
     history.push(response.message);
@@ -942,17 +929,23 @@ mod tests {
         let registry = ToolRegistry::new();
         let model = default_model();
         let cancel = CancelToken::none();
-        compact_history(
+        let event_tx = EventSender::new(raw_tx, 0);
+        let target = SummaryTarget {
             provider,
-            &model,
+            model: &model,
+            event_tx: &event_tx,
+            cancel: &cancel,
+            session_id,
+            retry: RetryPolicy::default(),
+            target_tokens: None,
+        };
+        compact_history(
+            &target,
             history,
-            &EventSender::new(raw_tx, 0),
             &test_hooks(&registry, session_id, &model, &cancel),
             &AgentConfig::default(),
             None,
             carry_len,
-            RetryPolicy::default(),
-            None,
         )
         .await
         .unwrap();

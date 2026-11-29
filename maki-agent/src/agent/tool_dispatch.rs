@@ -128,15 +128,7 @@ pub async fn run(
         }
         Verdict::Denied(reason) => {
             warn!(tool = %name, reason = %reason, "input hook stopped the call");
-            return ToolDoneEvent {
-                call: None,
-                id,
-                tool: Arc::from(name),
-                output: Arc::new(ToolOutput::Plain(reason.into())),
-                is_error: true,
-                annotation: None,
-                written_path: None,
-            };
+            return ToolDoneEvent::err(id, name, reason);
         }
     };
 
@@ -539,10 +531,7 @@ async fn run_inner(
     if let (Some(_), Route::Local(_) | Route::ToolSearch(_)) = (ask, &resolved.route)
         && let Err(e) = gate_on_input(ctx, &ToolKey::native(name), &id, input, ask).await
     {
-        return ToolDoneEvent {
-            tool: Arc::from(name),
-            ..ToolDoneEvent::error(id, e)
-        };
+        return ToolDoneEvent::err(id, name, e);
     }
     match resolved.route {
         Route::Local(local) => run_local_tool(&local.handler, id, name, input, ctx, origin).await,
@@ -553,17 +542,7 @@ async fn run_inner(
         }
         Route::Unknown => {
             warn!(tool = %name, "unknown tool");
-            ToolDoneEvent {
-                call: None,
-                id,
-                tool: Arc::from(UNKNOWN_MCP),
-                output: Arc::new(ToolOutput::Plain(
-                    format!("{UNKNOWN_TOOL_PREFIX}: {name}").into(),
-                )),
-                is_error: true,
-                annotation: None,
-                written_path: None,
-            }
+            ToolDoneEvent::err(id, UNKNOWN_MCP, format!("{UNKNOWN_TOOL_PREFIX}: {name}"))
         }
     }
 }
@@ -581,15 +560,7 @@ async fn run_native_tool(
     let tool_id: Arc<str> = Arc::from(entry.tool.name());
     let started = Instant::now();
 
-    let done_error = |msg: String| ToolDoneEvent {
-        call: None,
-        id: id.clone(),
-        tool: Arc::clone(&tool_id),
-        output: Arc::new(ToolOutput::Plain(msg.into())),
-        is_error: true,
-        annotation: None,
-        written_path: None,
-    };
+    let done_error = |msg: String| ToolDoneEvent::err(id.clone(), Arc::clone(&tool_id), msg);
 
     let invocation = match entry.tool.parse(input) {
         Ok(inv) => inv,
@@ -640,7 +611,7 @@ async fn run_native_tool(
         annotation: invocation.start_annotation(),
         input: None,
         raw_input: Some(input.clone()),
-        output: invocation.start_output(ctx),
+        output: None,
     };
     if origin.is_model() {
         let _ = ctx.event_tx.send(AgentEvent::ToolStart(Box::new(start)));
@@ -790,15 +761,7 @@ async fn run_local_tool(
             (e, true)
         }
     };
-    ToolDoneEvent {
-        call: None,
-        id,
-        tool: tool_id,
-        output: Arc::new(ToolOutput::Plain(output.into())),
-        is_error,
-        annotation: None,
-        written_path: None,
-    }
+    ToolDoneEvent::plain(id, tool_id, output, is_error)
 }
 
 /// Enforce permission for a native tool. MCP tools bypass this — they go
@@ -871,14 +834,8 @@ async fn execute_mcp_tool(
     ask: Option<&str>,
 ) -> ToolDoneEvent {
     emit_raw_start(ctx, origin, id, &tool, plain_tool_args(input), input);
-    let done = |output: String, is_error: bool| ToolDoneEvent {
-        call: None,
-        id: id.to_owned(),
-        tool: Arc::clone(&tool),
-        output: Arc::new(ToolOutput::Plain(output.into())),
-        is_error,
-        annotation: None,
-        written_path: None,
+    let done = |output: String, is_error: bool| {
+        ToolDoneEvent::plain(id.to_owned(), Arc::clone(&tool), output, is_error)
     };
 
     let perm_tool = match ToolKey::parse(&tool) {
@@ -922,8 +879,6 @@ pub(super) async fn process_tool_calls(
         .map(|(id, name, input)| (id.to_owned(), name.to_owned(), input.clone()))
         .collect();
 
-    let call_order: Vec<String> = tool_uses.iter().map(|(id, _, _)| id.clone()).collect();
-
     // History keeps the call as written; the run gets its pastes and drafts
     // filled in, which is why expansion precedes `strip_why` below.
     let mut expansions: HashMap<String, ToolExpansion> = history
@@ -932,11 +887,11 @@ pub(super) async fn process_tool_calls(
         .map(|expansion| (expansion.id.clone(), expansion))
         .collect();
 
-    let mut immediate_parts: Vec<ToolResultParts> = Vec::new();
-    let mut runnable: Vec<(String, String, Value, Vec<String>)> = Vec::new();
+    let mut ordered_results: Vec<(usize, ToolResultParts)> = Vec::with_capacity(tool_uses.len());
+    let mut runnable: Vec<(usize, String, String, Value, Vec<String>)> = Vec::new();
+    let mut records: Vec<super::turn_state::ToolCallRecord> = Vec::with_capacity(tool_uses.len());
 
-    let mut records: Vec<super::turn_state::ToolCallRecord> = Vec::new();
-    for (id, name, mut input) in tool_uses {
+    for (idx, (id, name, mut input)) in tool_uses.into_iter().enumerate() {
         let mut notes = Vec::new();
         let paste_error = match expansions.remove(&id) {
             Some(ToolExpansion {
@@ -972,7 +927,7 @@ pub(super) async fn process_tool_calls(
         if let Some(note) = skipped {
             warn!(tool = %name, note = %note, "skipping execution");
             let err = ToolDoneEvent::error(id.clone(), note.into_owned());
-            immediate_parts.push(ToolResultParts::from_event(&err));
+            ordered_results.push((idx, ToolResultParts::from_event(&err)));
             event_tx.try_send(AgentEvent::ToolDone(Box::new(err)));
             // A skipped call still counted as a call, and it came back an error.
             records.push(super::turn_state::ToolCallRecord {
@@ -983,16 +938,14 @@ pub(super) async fn process_tool_calls(
                 is_error: true,
             });
         } else {
-            runnable.push((id, name, input, notes));
+            runnable.push((idx, id, name, input, notes));
         }
     }
 
     let mut set = TaskSet::new();
-    let mut spawned_ids: Vec<String> = Vec::new();
-    let mut spawned_names: Vec<String> = Vec::new();
-    for (id, name, input, notes) in runnable {
-        spawned_ids.push(id.clone());
-        spawned_names.push(name.clone());
+    let mut spawned_meta: Vec<(usize, String, String)> = Vec::with_capacity(runnable.len());
+    for (idx, id, name, input, notes) in runnable {
+        spawned_meta.push((idx, id.clone(), name.clone()));
         let event_tx_clone = ctx.event_tx.clone();
         let tool_ctx = ToolContext {
             tool_use_id: Some(id.clone()),
@@ -1000,9 +953,11 @@ pub(super) async fn process_tool_calls(
             ..ctx.clone()
         };
         set.spawn(async move {
-            let started = Instant::now();
             let done = run(id, &name, &input, &tool_ctx, CallOrigin::Model).await;
-            let duration = started.elapsed();
+            let duration = done
+                .call
+                .as_ref()
+                .map_or(std::time::Duration::ZERO, |c| c.duration);
             // Take what history needs first, then hand the event to the UI by
             // move: cloning it duplicated the whole tool output, which for a
             // file read is every line of the file.
@@ -1019,14 +974,7 @@ pub(super) async fn process_tool_calls(
         });
     }
 
-    let mut results: Vec<ToolResultParts> = Vec::new();
-    for ((r, id), name) in set
-        .join_all()
-        .await
-        .into_iter()
-        .zip(spawned_ids)
-        .zip(spawned_names)
-    {
+    for (r, (idx, id, name)) in set.join_all().await.into_iter().zip(spawned_meta) {
         let (parts, duration, args) = match r {
             Ok((parts, duration, args)) => (parts, duration, args),
             Err(e) => {
@@ -1046,14 +994,16 @@ pub(super) async fn process_tool_calls(
             duration_ms: duration.as_millis() as u64,
             is_error: parts.is_error,
         });
-        results.push(parts);
+        ordered_results.push((idx, parts));
     }
 
     // Skipped calls answered at once and the rest as they finished, so the
     // results go back in the order the model made the calls.
-    let mut all_results = results;
-    all_results.extend(immediate_parts);
-    all_results.sort_by_key(|parts| call_order.iter().position(|id| *id == parts.id));
+    ordered_results.sort_by_key(|(idx, _)| *idx);
+    let all_results = ordered_results
+        .into_iter()
+        .map(|(_, parts)| parts)
+        .collect();
     let tool_msg = crate::types::tool_results_from_parts(all_results);
     event_tx.send(AgentEvent::ToolResultsSubmitted {
         message: Box::new(tool_msg.clone()),
