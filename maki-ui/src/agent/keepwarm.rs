@@ -28,7 +28,6 @@ pub(crate) const WARM_MAX_PINGS: u32 = 20;
 pub(crate) const WARM_MAX_MISSES: u32 = 2;
 
 const WARM_PROMPT: &str = "[keep-alive] Automated cache refresh, not a task. Reply with: ok";
-const COLD_PING_PREFIX: &str = "keep-alive ping ";
 
 const GOOGLE_PROVIDER: &str = "google";
 const GEMINI_ID_PREFIX: &str = "gemini";
@@ -55,21 +54,10 @@ pub(super) fn model_eligible(model: &Model) -> bool {
         && model.provider.as_ref() != GOOGLE_PROVIDER
 }
 
-/// Turns a keep-warm outcome into the warning reason shown in the
-/// `CacheMissPrompt` confirmation gate, or `None` when the cache stayed warm.
-pub(crate) fn miss_notification(
-    cache_read: u32,
-    ping: u32,
-    drift_reason: Option<&str>,
-) -> Option<String> {
-    if let Some(reason) = drift_reason {
-        return Some(format!("outbound cache guard: {reason}"));
-    }
-    (cache_read == 0).then(|| format!("{COLD_PING_PREFIX}{ping}/{WARM_MAX_PINGS} missed"))
-}
-
-pub(crate) fn is_cold_ping_reason(reason: &str) -> bool {
-    reason.starts_with(COLD_PING_PREFIX)
+/// The `CacheMissPrompt` reason for a ping the outbound guard aborted. A cold
+/// ping is no reason: it just rewrote the cache the next turn will read.
+pub(crate) fn miss_notification(drift_reason: Option<&str>) -> Option<String> {
+    drift_reason.map(|reason| format!("outbound cache guard: {reason}"))
 }
 
 /// Whether the idle timer may arm another ping: keep-warm on, model eligible,
@@ -202,21 +190,6 @@ mod tests {
         assert!(
             !warm_scheduled(true, &gemini, 0, false),
             "google disabled for keep-warm"
-        );
-    }
-
-    #[test_case(11_000, 1, None, None ; "warm_hit_stays_silent")]
-    #[test_case(0, 2, None, Some("keep-alive ping 2/20 missed") ; "cold_ping_notifies")]
-    #[test_case(0, 1, Some("`thinking` changed"), Some("outbound cache guard: `thinking` changed") ; "outbound_drift_notifies_reason")]
-    fn miss_notification_reports_drift_and_cold_pings(
-        cache_read: u32,
-        ping: u32,
-        drift: Option<&str>,
-        expected: Option<&str>,
-    ) {
-        assert_eq!(
-            miss_notification(cache_read, ping, drift).as_deref(),
-            expected
         );
     }
 

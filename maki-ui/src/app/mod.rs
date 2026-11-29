@@ -2349,8 +2349,7 @@ impl App {
                     ping,
                 });
             }
-            if let Some(reason) =
-                crate::agent::keepwarm::miss_notification(cache_read, ping, drift_reason.as_deref())
+            if let Some(reason) = crate::agent::keepwarm::miss_notification(drift_reason.as_deref())
             {
                 self.mark_cache_miss(reason.clone());
                 self.status_bar.flash_styled(
@@ -2358,14 +2357,6 @@ impl App {
                     theme::current().status_retry_error,
                 );
             } else {
-                if self
-                    .cache_miss_reason
-                    .as_deref()
-                    .is_some_and(crate::agent::keepwarm::is_cold_ping_reason)
-                {
-                    self.cache_miss_forced = false;
-                    self.cache_miss_reason = None;
-                }
                 self.last_turn_at = Some(Instant::now());
                 self.update_cache_miss_warning();
                 self.status_bar.flash_styled(

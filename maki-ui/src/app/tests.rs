@@ -9026,37 +9026,46 @@ fn keepwarm_outbound_drift_opens_cache_miss_confirm_with_reason() {
     assert!(rendered.contains(DRIFT), "{rendered}");
 }
 
+fn warm_ping(app: &mut App, cache_read: u32, ping: u32) {
+    app.update(Msg::Agent(Box::new(Envelope {
+        run_id: RESTORE_RUN_ID,
+        subagent: None,
+        event: AgentEvent::CacheKeptWarm {
+            cache_read,
+            ping,
+            drift_reason: None,
+        },
+    })));
+}
+
+/// A cold ping just rewrote the cache, so the next turn hits: it must not
+/// gate the prompt, nor erase a reason that really does guarantee a miss.
 #[test]
-fn warm_hit_clears_cold_ping_miss_and_session_reset_clears_cache_state() {
+fn cold_ping_neither_forces_a_miss_nor_erases_a_real_one() {
     let mut app = test_app();
     app.state.context_size = 150_000;
     app.last_turn_at = Some(std::time::Instant::now());
 
-    app.update(Msg::Agent(Box::new(Envelope {
-        run_id: RESTORE_RUN_ID,
-        subagent: None,
-        event: AgentEvent::CacheKeptWarm {
-            cache_read: 0,
-            ping: 1,
-            drift_reason: None,
-        },
-    })));
-    assert!(app.cache_miss_forced);
+    warm_ping(&mut app, 0, 1);
+    assert!(!app.cache_miss_forced);
     assert!(app.cache_warm.is_some());
 
-    app.update(Msg::Agent(Box::new(Envelope {
-        run_id: RESTORE_RUN_ID,
-        subagent: None,
-        event: AgentEvent::CacheKeptWarm {
-            cache_read: 120_000,
-            ping: 2,
-            drift_reason: None,
-        },
-    })));
-    assert!(!app.cache_miss_forced);
-    assert!(app.cache_miss_reason.is_none());
+    app.mark_cache_miss(CACHE_MISS_REASON_THINKING);
+    warm_ping(&mut app, 0, 2);
+    warm_ping(&mut app, 120_000, 3);
+    assert!(app.cache_miss_forced);
+    assert_eq!(
+        app.cache_miss_reason.as_deref(),
+        Some(CACHE_MISS_REASON_THINKING)
+    );
+}
 
-    app.mark_cache_miss("model changed");
+#[test]
+fn session_reset_clears_cache_state() {
+    let mut app = test_app();
+    app.last_turn_at = Some(std::time::Instant::now());
+    warm_ping(&mut app, 120_000, 1);
+    app.mark_cache_miss(CACHE_MISS_REASON_THINKING);
     app.reset_session();
     assert!(!app.cache_miss_forced);
     assert!(app.cache_miss_reason.is_none());
