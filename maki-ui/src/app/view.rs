@@ -111,10 +111,10 @@ impl App {
         let below_active = splits.rect(Split::Below).is_some();
         let bottom_takeover = self.form_visible() || below_active;
         let max_bottom = inner.height.saturating_sub(MIN_CHAT_ROWS);
-        let bottom_height = if self.permission_prompt.is_open() {
-            self.permission_prompt.height(inner.width).min(max_bottom)
-        } else if self.cache_miss_prompt.is_open() {
+        let bottom_height = if self.cache_miss_prompt.is_open() {
             self.cache_miss_prompt.height(inner.width).min(max_bottom)
+        } else if self.permission_prompt.is_open() {
+            self.permission_prompt.height(inner.width).min(max_bottom)
         } else if self.pack_review.is_open() {
             self.pack_review.height(inner.width).min(max_bottom)
         } else if below_active {
@@ -198,10 +198,10 @@ impl App {
     /// take the box off screen, and a box scrolled off its own viewport draws
     /// without a caret.
     fn render_bottom_panel(&mut self, frame: &mut Frame, layout: &ViewLayout) -> Option<Position> {
-        if self.permission_prompt.is_open() {
-            self.permission_prompt.view(frame, layout.bottom_area);
-        } else if self.cache_miss_prompt.is_open() {
+        if self.cache_miss_prompt.is_open() {
             self.cache_miss_prompt.view(frame, layout.bottom_area);
+        } else if self.permission_prompt.is_open() {
+            self.permission_prompt.view(frame, layout.bottom_area);
         } else if self.pack_review.is_open() {
             self.pack_review.view(frame, layout.bottom_area);
         } else if !self.is_main_chat() {

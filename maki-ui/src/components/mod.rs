@@ -47,7 +47,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use maki_agent::AgentInput;
 use maki_agent::{BufferSnapshot, ToolInput, ToolOutput};
 use maki_lua::{PackCommand, PackPlan};
-use maki_providers::{ImageSource, Message, ModelTier};
+use maki_providers::{ImageSource, Message};
 use ratatui::text::{Line, Span};
 
 pub(crate) use maki_providers::IMAGE_PLACEHOLDER;
@@ -240,22 +240,20 @@ pub enum Action {
     RefreshProvider {
         slug: String,
     },
-    AssignTier(String, ModelTier),
-    UnassignTier(String, ModelTier),
     RefreshModels,
     RefreshUsage,
     Compact(Option<String>),
-    Checkpoint,
     ToggleMcp(String, bool),
     OpenEditor(PathBuf),
     EditInputInEditor,
     Btw(String),
-    RenameSession(Vec<maki_providers::Message>),
     PreparePack(PackCommand),
     Suspend,
-    Quit,
-    EditSystemPrompt,
-    EditSlotOverride(maki_agent::prompt::Slot),
+    EditPromptOverride {
+        file: &'static str,
+        seed: &'static str,
+    },
+    ShiftSession(i32),
     RunLogsCommand,
 }
 

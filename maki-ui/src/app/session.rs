@@ -8,7 +8,6 @@ use crate::app::{FLASH_NO_AFTER_SOURCES, FLASH_NO_INSTRUCTION_FILES};
 use crate::chat::{Chat, DONE_TEXT, history_to_display};
 use crate::components::Action;
 use crate::components::rewind_picker::{RewindEntry, display_msg_index_for_turn};
-use crate::components::settings_picker::UserSettings;
 use maki_agent::ToolOutput;
 use maki_lua::SessionEndReason;
 use maki_providers::{
@@ -243,6 +242,10 @@ impl App {
         self.chats.push(main);
         self.active_chat = 0;
         self.chat_index.clear();
+        self.subagent_answers.clear();
+        self.subagent_inputs.clear();
+        self.subagent_runs.clear();
+        self.paused_tasks.clear();
         self.status = Status::Idle;
         self.clear_exit_request();
         self.queue.clear();
@@ -575,65 +578,6 @@ impl App {
         self.restore_display();
 
         self.install_local_history()
-    }
-
-    pub(crate) fn load_session(&mut self, session_id: MakiId) -> Vec<Action> {
-        let open = match OpenSession::load(session_id, &self.storage) {
-            Ok(open) => open,
-            Err(e) => {
-                self.status_bar
-                    .flash(format!("Failed to load session: {e}"));
-                return vec![];
-            }
-        };
-        let loaded = self.apply_loaded_session(open, &self.state.model.clone());
-        vec![Action::RestartAgent(loaded)]
-    }
-
-    pub(super) fn shift_session(&mut self, delta: i32) -> Vec<Action> {
-        self.checkpoint_now();
-        let settings = UserSettings::load();
-        let summaries_res = if settings.global_sessions {
-            AppSession::list_all(&self.storage)
-        } else {
-            AppSession::list(&self.state.session.cwd, &self.storage)
-        };
-        let summaries = match summaries_res {
-            Ok(list) => list,
-            Err(e) => {
-                self.status_bar
-                    .flash(format!("Failed to list sessions: {e}"));
-                return vec![];
-            }
-        };
-
-        if summaries.len() <= 1 {
-            self.status_bar
-                .flash("No other sessions to switch to".into());
-            return vec![];
-        }
-
-        let current_id = &self.state.session.id;
-        let current_pos = summaries.iter().position(|s| s.id == *current_id);
-
-        let target_idx = match current_pos {
-            Some(pos) => {
-                if delta < 0 {
-                    (pos + 1) % summaries.len()
-                } else {
-                    (pos + summaries.len() - 1) % summaries.len()
-                }
-            }
-            None => 0,
-        };
-
-        let target_id = summaries[target_idx].id;
-        let target_title = &summaries[target_idx].title;
-
-        let actions = self.load_session(target_id);
-        self.status_bar
-            .flash(format!("Switched to session: {target_title}"));
-        actions
     }
 
     pub(crate) fn export_session_to_markdown(&self) -> String {

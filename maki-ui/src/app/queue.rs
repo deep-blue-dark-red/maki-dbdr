@@ -214,6 +214,16 @@ impl App {
         });
     }
 
+    pub(super) fn queue_rename(&mut self, messages: Vec<maki_providers::Message>) {
+        let Some(ref shared) = self.queue.shared else {
+            return;
+        };
+        shared.push(QueueItem::Rename {
+            messages,
+            run_id: self.run_id,
+        });
+    }
+
     /// Agent reached a deferred message: time to draw the bubble. Restored
     /// queue items start runs without `start_run`, so this is where the app
     /// learns the agent is busy. Immediate-dispatch items skip this event,

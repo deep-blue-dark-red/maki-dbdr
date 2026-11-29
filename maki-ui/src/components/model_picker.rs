@@ -181,7 +181,9 @@ impl PickerItem for ModelEntry {
         // Same `[level]` style the status bar uses for the live thinking level;
         // the global default stays implicit, so the row pads instead.
         if self.thinking == DEFAULT_THINKING {
-            spans.push(Span::raw(" ".repeat(thinking_label(self.thinking).len() + 2)));
+            spans.push(Span::raw(
+                " ".repeat(thinking_label(self.thinking).len() + 2),
+            ));
         } else {
             spans.push(Span::styled(thinking_label(self.thinking), t.status_dim));
             spans.push(Span::raw("  "));
@@ -1118,7 +1120,12 @@ mod tests {
         }
         assert!(matches!(
             p.handle_key(key(KeyCode::Char('R'))),
-            ModelPickerAction::SetThinkingDefault(_, StoredThinking::Effort { level: Effort::Minimal })
+            ModelPickerAction::SetThinkingDefault(
+                _,
+                StoredThinking::Effort {
+                    level: Effort::Minimal
+                }
+            )
         ));
     }
 
@@ -1182,7 +1189,9 @@ mod tests {
         let _ = p.handle_key(key(KeyCode::Char('T')));
         assert_eq!(
             p.picker.selected_item().map(|e| e.thinking),
-            Some(StoredThinking::Effort { level: Effort::High })
+            Some(StoredThinking::Effort {
+                level: Effort::High
+            })
         );
         let _ = p.handle_key(key(KeyCode::Char('R')));
         assert_eq!(

@@ -510,11 +510,8 @@ pub struct App {
     /// than the session's stored one: a restored session may name another
     /// model, and the event loop swaps the live one in on the first tick.
     announced_model_spec: String,
-    /// The value Lua was last told about. A fast typist would otherwise wake
-    /// every handler once per keystroke.
-    announced_input: String,
-    /// The buffer revision behind [`Self::announced_input`], so the per-frame
-    /// tick diff reads two fields instead of re-joining the whole prompt.
+    /// The buffer revision Lua was last told about, so the per-frame tick diff
+    /// reads two fields instead of re-joining the whole prompt.
     announced_input_version: u64,
     /// The caret Lua was last told about, diffed alongside the value so a
     /// caret that moved on its own is reported once and a frame that moved
@@ -672,7 +669,6 @@ impl App {
             model_policy: Arc::clone(&model_policy),
             lua_event_handle,
             announced_model_spec: model.spec(),
-            announced_input: String::new(),
             announced_input_version: 0,
             announced_cursor: 0,
             input_writer: InputWriter::Untouched,
@@ -910,10 +906,10 @@ impl App {
         // writer flag.
         let source = self.input_writer.take().into_source(version);
         let cursor_only = value_unchanged;
-        self.announced_input = self.input_box.buffer.value();
+        let text = self.input_box.buffer.value();
         self.announced_input_version = version;
         self.announced_cursor = cursor;
-        self.fire_input_changed(source, cursor_only);
+        self.fire_input_changed(&text, source, cursor_only);
         Dirty::NO
     }
 
@@ -937,23 +933,73 @@ impl App {
         if mem::take(&mut self.input_fired_this_frame) {
             return;
         }
-        self.announced_input = self.input_box.buffer.value();
+        let text = self.input_box.buffer.value();
         self.announced_input_version = self.input_box.buffer.version();
         self.announced_cursor = self.input_box.buffer.cursor_byte();
-        self.fire_input_changed(None, false);
+        self.fire_input_changed(&text, None, false);
     }
 
-    fn fire_input_changed(&mut self, source: Option<Arc<str>>, cursor_only: bool) {
+    fn fire_input_changed(&mut self, text: &str, source: Option<Arc<str>>, cursor_only: bool) {
         self.fire_session_autocmd(
             "InputChanged",
             serde_json::json!({
-                "text": self.announced_input,
+                "text": text,
                 "cursor": self.announced_cursor,
                 "version": self.input_box.buffer.version(),
                 "source": source,
                 "cursor_only": cursor_only,
             }),
         );
+    }
+
+    fn copy_and_flash(&mut self, text: &str, label: &str) {
+        match self.clipboard.copy_text(text) {
+            Ok(crate::clipboard::CopyResult::Copied) => {
+                self.flash(format!("Copied {label} to clipboard"));
+            }
+            Ok(crate::clipboard::CopyResult::Noop) => {}
+            Err(e) => self.flash(format!("Copy failed: {e}")),
+        }
+    }
+
+    fn save_export_file(&mut self, default_filename: &str, text: &str, label: &str) {
+        let settings = UserSettings::load();
+        let base_path =
+            settings.resolved_export_path(std::path::Path::new(&self.state.session.cwd));
+        let filepath = if base_path.is_file() {
+            base_path
+        } else {
+            let _ = std::fs::create_dir_all(&base_path);
+            base_path.join(default_filename)
+        };
+        match std::fs::write(&filepath, text) {
+            Ok(_) => self.flash(format!("Saved {label} to {}", filepath.display())),
+            Err(e) => self.flash(format!("Failed to save {label}: {e}")),
+        }
+    }
+
+    fn mutate_settings(&mut self, f: impl FnOnce(&mut UserSettings)) -> UserSettings {
+        let mut settings = UserSettings::load();
+        f(&mut settings);
+        settings.save();
+        settings
+    }
+
+    fn edit_slot_override(slot: maki_agent::prompt::Slot) -> Vec<Action> {
+        let Some(file) = maki_agent::prompt::slot_override_file(slot) else {
+            return vec![];
+        };
+        vec![Action::EditPromptOverride {
+            file,
+            seed: slot.default_content().unwrap_or(""),
+        }]
+    }
+
+    fn edit_system_prompt_action() -> Vec<Action> {
+        vec![Action::EditPromptOverride {
+            file: maki_agent::prompt::USER_SYSTEM_PROMPT_FILE,
+            seed: maki_agent::prompt::SYSTEM_PROMPT,
+        }]
     }
 
     pub(crate) fn record_recent_model(&mut self, spec: &str) {
@@ -1352,12 +1398,12 @@ impl App {
 
         if self.system_prompt_modal.is_open() {
             return Some(match self.system_prompt_modal.handle_key(key) {
-                SystemPromptAction::Edit => vec![Action::EditSystemPrompt],
+                SystemPromptAction::Edit => Self::edit_system_prompt_action(),
                 SystemPromptAction::EditIdentity => {
-                    vec![Action::EditSlotOverride(maki_agent::prompt::Slot::Identity)]
+                    Self::edit_slot_override(maki_agent::prompt::Slot::Identity)
                 }
                 SystemPromptAction::EditTone => {
-                    vec![Action::EditSlotOverride(maki_agent::prompt::Slot::Tone)]
+                    Self::edit_slot_override(maki_agent::prompt::Slot::Tone)
                 }
                 SystemPromptAction::PickInstructions => {
                     self.open_instruction_file_picker();
@@ -1375,32 +1421,12 @@ impl App {
             match self.tool_prompt_modal.handle_key(key) {
                 ToolPromptAction::Copy => {
                     if let Some(text) = self.tool_prompt_modal.text() {
-                        match self.clipboard.copy_text(&text) {
-                            Ok(crate::clipboard::CopyResult::Copied) => {
-                                self.flash("Copied tool prompt to clipboard".into());
-                            }
-                            Ok(crate::clipboard::CopyResult::Noop) => {}
-                            Err(e) => self.flash(format!("Copy failed: {e}")),
-                        }
+                        self.copy_and_flash(&text, "tool prompt");
                     }
                 }
                 ToolPromptAction::Save => {
                     if let Some(text) = self.tool_prompt_modal.text() {
-                        let settings = UserSettings::load();
-                        let base_path = settings
-                            .resolved_export_path(std::path::Path::new(&self.state.session.cwd));
-                        let filepath = if base_path.is_file() {
-                            base_path
-                        } else {
-                            let _ = std::fs::create_dir_all(&base_path);
-                            base_path.join(TOOL_PROMPT_EXPORT_FILE)
-                        };
-                        match std::fs::write(&filepath, text) {
-                            Ok(_) => {
-                                self.flash(format!("Saved tool prompt to {}", filepath.display()))
-                            }
-                            Err(e) => self.flash(format!("Failed to save tool prompt: {e}")),
-                        }
+                        self.save_export_file(TOOL_PROMPT_EXPORT_FILE, &text, "tool prompt");
                     }
                 }
                 ToolPromptAction::None => {}
@@ -1441,68 +1467,27 @@ impl App {
         }
 
         if self.export_picker.is_open() {
-            match self.export_picker.handle_key(key) {
-                ExportPickerAction::Select(entry) => {
-                    let settings = UserSettings::load();
-                    let base_path = settings
-                        .resolved_export_path(std::path::Path::new(&self.state.session.cwd));
-                    match entry.export_type {
-                        ExportType::MarkdownClipboard => {
-                            let text = self.export_session_to_markdown();
-                            match self.clipboard.copy_text(&text) {
-                                Ok(crate::clipboard::CopyResult::Copied) => {
-                                    self.flash("Copied transcript to clipboard".into());
-                                }
-                                Ok(crate::clipboard::CopyResult::Noop) => {}
-                                Err(e) => {
-                                    self.flash(format!("Copy failed: {e}"));
-                                }
-                            }
-                        }
-                        ExportType::MarkdownSave => {
-                            let text = self.export_session_to_markdown();
-                            let filepath = if base_path.is_file() {
-                                base_path
-                            } else {
-                                let _ = std::fs::create_dir_all(&base_path);
-                                base_path.join(format!("session-{}.md", self.state.session.id))
-                            };
-                            match std::fs::write(&filepath, text) {
-                                Ok(_) => self
-                                    .flash(format!("Saved transcript to {}", filepath.display())),
-                                Err(e) => self.flash(format!("Failed to save transcript: {e}")),
-                            }
-                        }
-                        ExportType::JsonClipboard => {
-                            let text = self.export_session_to_json();
-                            match self.clipboard.copy_text(&text) {
-                                Ok(crate::clipboard::CopyResult::Copied) => {
-                                    self.flash("Copied JSON session to clipboard".into());
-                                }
-                                Ok(crate::clipboard::CopyResult::Noop) => {}
-                                Err(e) => {
-                                    self.flash(format!("Copy failed: {e}"));
-                                }
-                            }
-                        }
-                        ExportType::JsonSave => {
-                            let text = self.export_session_to_json();
-                            let filepath = if base_path.is_file() {
-                                base_path
-                            } else {
-                                let _ = std::fs::create_dir_all(&base_path);
-                                base_path.join(format!("session-{}.json", self.state.session.id))
-                            };
-                            match std::fs::write(&filepath, text) {
-                                Ok(_) => self
-                                    .flash(format!("Saved JSON session to {}", filepath.display())),
-                                Err(e) => self.flash(format!("Failed to save JSON session: {e}")),
-                            }
-                        }
+            if let ExportPickerAction::Select(entry) = self.export_picker.handle_key(key) {
+                match entry.export_type {
+                    ExportType::MarkdownClipboard => {
+                        let text = self.export_session_to_markdown();
+                        self.copy_and_flash(&text, "transcript");
+                    }
+                    ExportType::MarkdownSave => {
+                        let text = self.export_session_to_markdown();
+                        let file = format!("session-{}.md", self.state.session.id);
+                        self.save_export_file(&file, &text, "transcript");
+                    }
+                    ExportType::JsonClipboard => {
+                        let text = self.export_session_to_json();
+                        self.copy_and_flash(&text, "JSON session");
+                    }
+                    ExportType::JsonSave => {
+                        let text = self.export_session_to_json();
+                        let file = format!("session-{}.json", self.state.session.id);
+                        self.save_export_file(&file, &text, "JSON session");
                     }
                 }
-                ExportPickerAction::Consumed => {}
-                ExportPickerAction::Close => {}
             }
             return Some(vec![]);
         }
@@ -1633,115 +1618,77 @@ impl App {
 
         if self.model_picker.is_open() {
             return Some(match self.model_picker.handle_key(key) {
-                ModelPickerAction::Consumed => vec![],
-                ModelPickerAction::Select(spec) => {
-                    vec![Action::ChangeModel(spec)]
-                }
+                ModelPickerAction::Consumed | ModelPickerAction::Close => vec![],
+                ModelPickerAction::Select(spec) => vec![Action::ChangeModel(spec)],
                 ModelPickerAction::AssignTier(spec, tier) => {
-                    vec![Action::AssignTier(spec, tier)]
+                    maki_providers::model_registry::set_and_persist(spec, tier, &self.storage);
+                    vec![]
                 }
                 ModelPickerAction::UnassignTier(spec, tier) => {
-                    vec![Action::UnassignTier(spec, tier)]
+                    maki_providers::model_registry::unset_and_persist(&spec, tier, &self.storage);
+                    vec![]
                 }
                 ModelPickerAction::SetThinkingDefault(spec, level) => {
                     maki_storage::model::set_thinking_default(&self.storage, &spec, level);
                     vec![]
                 }
-                ModelPickerAction::Close => vec![],
             });
         }
 
         if self.settings_picker.is_open() {
+            let toggle_flash = |label: &str, enabled: bool| {
+                format!("{label} {}", if enabled { "enabled" } else { "disabled" })
+            };
             return Some(match self.settings_picker.handle_key(key) {
-                SettingsPickerAction::Consumed => vec![],
+                SettingsPickerAction::Consumed | SettingsPickerAction::Closed => vec![],
                 SettingsPickerAction::ToggleShowSystemPrompt(val) => {
-                    let mut settings = UserSettings::load();
-                    settings.show_system_prompt = val;
-                    settings.save();
+                    self.mutate_settings(|s| s.show_system_prompt = val);
                     vec![]
                 }
                 SettingsPickerAction::ToggleApiLogging(val) => {
-                    let mut settings = UserSettings::load();
-                    settings.api_logging = val;
-                    settings.save();
+                    self.mutate_settings(|s| s.api_logging = val);
                     vec![]
                 }
                 SettingsPickerAction::ToggleShowReasoning(val) => {
-                    let mut settings = UserSettings::load();
-                    settings.show_reasoning = val;
-                    settings.save();
+                    self.mutate_settings(|s| s.show_reasoning = val);
                     vec![]
                 }
                 SettingsPickerAction::ToggleShowTokenStats(val) => {
-                    let mut settings = UserSettings::load();
-                    settings.show_token_stats = val;
-                    settings.save();
+                    self.mutate_settings(|s| s.show_token_stats = val);
                     self.show_token_stats = val;
                     vec![]
                 }
                 SettingsPickerAction::ToggleGlobalSessions(val) => {
-                    let mut settings = UserSettings::load();
-                    settings.global_sessions = val;
-                    settings.save();
-                    if val {
-                        self.status_bar.flash("Global sessions enabled".into());
-                    } else {
-                        self.status_bar.flash("Global sessions disabled".into());
-                    }
+                    self.mutate_settings(|s| s.global_sessions = val);
+                    self.status_bar.flash(toggle_flash("Global sessions", val));
                     vec![]
                 }
                 SettingsPickerAction::ToggleSpinnerEnabled(val) => {
-                    let mut settings = UserSettings::load();
-                    settings.spinner_enabled = val;
-                    settings.save();
+                    let settings = self.mutate_settings(|s| s.spinner_enabled = val);
                     crate::animation::set_spinner_config(crate::animation::SpinnerConfig {
                         enabled: val,
                         style: spinner_style_from_str(&settings.spinner_style),
                     });
-                    if val {
-                        self.status_bar.flash("Spinner enabled".into());
-                    } else {
-                        self.status_bar.flash("Spinner disabled".into());
-                    }
+                    self.status_bar.flash(toggle_flash("Spinner", val));
                     vec![]
                 }
                 SettingsPickerAction::ToggleKeepCacheWarm(val) => {
-                    let mut settings = UserSettings::load();
-                    settings.keep_cache_warm = val;
-                    settings.save();
-                    if val {
-                        self.status_bar.flash("Cache keep-warm enabled".into());
-                    } else {
-                        self.status_bar.flash("Cache keep-warm disabled".into());
-                    }
+                    self.mutate_settings(|s| s.keep_cache_warm = val);
+                    self.status_bar.flash(toggle_flash("Cache keep-warm", val));
                     vec![]
                 }
-                SettingsPickerAction::EditLogCommand => {
+                SettingsPickerAction::EditLogCommand | SettingsPickerAction::OpenUserConfig => {
                     self.settings_picker.close();
-                    if let Ok(path) = crate::config::config_path() {
-                        vec![Action::OpenEditor(path)]
-                    } else {
-                        vec![]
-                    }
-                }
-                SettingsPickerAction::OpenUserConfig => {
-                    self.settings_picker.close();
-                    if let Ok(path) = crate::config::config_path() {
-                        vec![Action::OpenEditor(path)]
-                    } else {
-                        vec![]
-                    }
+                    crate::config::config_path()
+                        .map(|p| vec![Action::OpenEditor(p)])
+                        .unwrap_or_default()
                 }
                 SettingsPickerAction::OpenSystemConfig => {
                     self.settings_picker.close();
-                    let path = maki_config::global_config_dir().map(|d| d.join("init.lua"));
-                    if let Some(p) = path {
-                        vec![Action::OpenEditor(p)]
-                    } else {
-                        vec![]
-                    }
+                    maki_config::global_config_dir()
+                        .map(|d| vec![Action::OpenEditor(d.join("init.lua"))])
+                        .unwrap_or_default()
                 }
-                SettingsPickerAction::Closed => vec![],
             });
         }
 
@@ -2007,27 +1954,25 @@ impl App {
 
     fn handle_main_chat_key(&mut self, key: KeyEvent) -> Vec<Action> {
         if key::EDIT_SYSTEM_PROMPT.matches(key) {
-            return vec![Action::EditSystemPrompt];
+            return Self::edit_system_prompt_action();
         }
         if key::SESSIONS.matches(key) {
             self.run_lua_command("/sessions", String::new(), 0);
             return vec![];
         }
         if key::SHIFT_SESSION_DOWN.matches(key) {
-            return self.shift_session(-1);
+            return vec![Action::ShiftSession(-1)];
         }
         if key::SHIFT_SESSION_UP.matches(key) {
-            return self.shift_session(1);
+            return vec![Action::ShiftSession(1)];
         }
         if key::TOGGLE_GLOBAL_SESSIONS.matches(key) {
-            let mut settings = UserSettings::load();
-            settings.global_sessions = !settings.global_sessions;
-            settings.save();
-            if settings.global_sessions {
-                self.status_bar.flash("Global sessions enabled".into());
+            let settings = self.mutate_settings(|s| s.global_sessions = !s.global_sessions);
+            self.status_bar.flash(if settings.global_sessions {
+                "Global sessions enabled".into()
             } else {
-                self.status_bar.flash("Global sessions disabled".into());
-            }
+                "Global sessions disabled".into()
+            });
             return vec![];
         }
         if key::EDIT_INPUT.matches(key) {
@@ -2037,13 +1982,7 @@ impl App {
             return self.run_builtin(BuiltinAction::ModelPicker);
         }
         if key::OPEN_EDITOR.matches(key) {
-            return match self.state.plan.path() {
-                Some(p) => vec![Action::OpenEditor(p.to_path_buf())],
-                None => {
-                    self.flash(FLASH_NO_PLAN.into());
-                    vec![]
-                }
-            };
+            return self.run_builtin(BuiltinAction::PlanEditor);
         }
         if is_ctrl(&key) {
             if key::POP_QUEUE.matches(key) {
@@ -2205,7 +2144,8 @@ impl App {
         let context = parts.join("\n\n");
         let msg = Message::user(context);
         self.flash("Renaming session…".into());
-        vec![Action::RenameSession(vec![msg])]
+        self.queue_rename(vec![msg]);
+        vec![]
     }
 
     pub(crate) fn apply_rename(&mut self, title: String) {
@@ -2996,18 +2936,14 @@ impl App {
                 vec![Action::Compact(instructions)]
             }
             "/checkpoint" => {
-                if self.status == Status::Streaming {
-                    self.queue_checkpoint();
-                    return vec![];
+                if self.status != Status::Streaming {
+                    self.status = Status::Streaming;
+                    self.start_turn_timer();
                 }
-                self.status = Status::Streaming;
-                self.start_turn_timer();
-                vec![Action::Checkpoint]
-            }
-            "/help" => {
-                self.help_modal.toggle();
+                self.queue_checkpoint();
                 vec![]
             }
+            "/help" => self.run_builtin(BuiltinAction::Help),
             "/plugins" => {
                 self.plugins_modal.open(&self.lua_event_handle);
                 vec![]
@@ -3053,10 +2989,7 @@ impl App {
                 self.settings_picker.open(&settings);
                 vec![]
             }
-            "/model" => {
-                self.model_picker.open(&self.state.model.spec());
-                vec![Action::RefreshModels]
-            }
+            "/model" => self.run_builtin(BuiltinAction::ModelPicker),
             "/theme" => {
                 self.theme_picker.open();
                 vec![]
@@ -3756,13 +3689,7 @@ impl App {
                 self.plan_form.hide();
                 vec![]
             }
-            PlanFormAction::OpenEditor => match self.state.plan.path() {
-                Some(p) => vec![Action::OpenEditor(p.to_path_buf())],
-                None => {
-                    self.flash(FLASH_NO_PLAN.into());
-                    vec![]
-                }
-            },
+            PlanFormAction::OpenEditor => self.run_builtin(BuiltinAction::PlanEditor),
             PlanFormAction::Implement => {
                 self.plan_answers.abandon();
                 self.implement_plan(false)

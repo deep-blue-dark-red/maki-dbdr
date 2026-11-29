@@ -1180,18 +1180,24 @@ impl<'t> EventLoop<'t> {
         }
     }
 
+    /// Suspends terminal input around an external terminal owner (`$EDITOR`,
+    /// shell command, `Ctrl+Z`) and resets focus state on return.
+    fn with_paused_terminal<R>(&mut self, f: impl FnOnce(&mut ratatui::DefaultTerminal) -> R) -> R {
+        let out = {
+            let _pause = self.input.pause();
+            f(self.terminal)
+        };
+        self.focus.on_resume();
+        out
+    }
+
     /// Exits with the editor's status code; `-1` (flashed on the session's
     /// app) when the editor could not be launched.
     fn open_editor(&mut self, idx: usize, path: &std::path::Path) -> i32 {
-        let result = {
-            let _pause = self.input.pause();
-            terminal::open_in_editor(path, self.terminal)
-        };
+        let result = self.with_paused_terminal(|t| terminal::open_in_editor(path, t));
         if matches!(crate::config::config_path(), Ok(p) if p == path) {
             crate::components::settings_picker::UserSettings::reload();
         }
-        // The editor owned the terminal; whatever focus state we had is stale.
-        self.focus.on_resume();
         match result {
             Ok(code) => code,
             Err(e) => {
@@ -1450,14 +1456,10 @@ impl<'t> EventLoop<'t> {
                 let _ = reply_tx.send(Ok(json!(id)));
             }
             SessionRequest::Prompt { id, text } => {
-                let idx = match id {
-                    None => Ok(self.focused),
-                    Some(id) => parse_session_id(&id).and_then(|id| {
-                        self.position(id)
-                            .ok_or_else(|| format!("{NOT_LIVE_ERR}: {id}"))
-                    }),
-                };
-                let _ = reply_tx.send(idx.and_then(|idx| self.submit_text(idx, text)));
+                let reply = self
+                    .resolve_session_index(id.as_deref())
+                    .and_then(|idx| self.submit_text(idx, text));
+                let _ = reply_tx.send(reply);
             }
             SessionRequest::Focus { id } => {
                 let reply = parse_session_id(&id)
@@ -1638,6 +1640,14 @@ impl<'t> EventLoop<'t> {
         self.sessions.len() - 1
     }
 
+    fn swap_session_in_place(&mut self, idx: usize, open: OpenSession, slot: Arc<ModelSlot>) {
+        let history = self.sessions[idx]
+            .app
+            .apply_loaded_session(open, &slot.model);
+        self.apply_model(idx, slot);
+        self.respawn_agent(idx, history);
+    }
+
     /// Focus a live session, or bring a stored one up: in place when the
     /// focused session is a blank idle one (nothing worth keeping), otherwise
     /// as a new runtime so the session you came from stays live.
@@ -1653,12 +1663,7 @@ impl<'t> EventLoop<'t> {
         let (slot, reason) = self.slots.get_or_fallback(&open.session.model);
         let focused = &self.sessions[self.focused];
         if SessionStatus::of(&focused.app) == SessionStatus::Idle && focused.app.is_blank() {
-            let idx = self.focused;
-            let history = self.sessions[idx]
-                .app
-                .apply_loaded_session(open, &slot.model);
-            self.apply_model(idx, slot);
-            self.respawn_agent(idx, history);
+            self.swap_session_in_place(self.focused, open, slot);
         } else {
             self.focused = self.push_runtime(self.ctx.spawn_runtime(open, slot));
         }
@@ -1666,6 +1671,58 @@ impl<'t> EventLoop<'t> {
             self.focused_app().flash(reason);
         }
         Ok(())
+    }
+
+    fn shift_session(&mut self, idx: usize, delta: i32) {
+        self.sessions[idx].app.checkpoint_now();
+        let settings = crate::components::settings_picker::UserSettings::load();
+        let summaries_res = if settings.global_sessions {
+            crate::AppSession::list_all(&self.ctx.storage)
+        } else {
+            crate::AppSession::list(&self.sessions[idx].app.state.session.cwd, &self.ctx.storage)
+        };
+        let summaries = match summaries_res {
+            Ok(list) => list,
+            Err(e) => {
+                self.sessions[idx]
+                    .app
+                    .flash(format!("Failed to list sessions: {e}"));
+                return;
+            }
+        };
+        if summaries.len() <= 1 {
+            self.sessions[idx]
+                .app
+                .flash("No other sessions to switch to".into());
+            return;
+        }
+        let current_id = self.sessions[idx].app.state.session.id;
+        let target_idx = match summaries.iter().position(|s| s.id == current_id) {
+            Some(pos) if delta < 0 => (pos + 1) % summaries.len(),
+            Some(pos) => (pos + summaries.len() - 1) % summaries.len(),
+            None => 0,
+        };
+        let target_id = summaries[target_idx].id;
+        let target_title = summaries[target_idx].title.clone();
+        if let Some(live_idx) = self.position(target_id) {
+            self.focused = live_idx;
+            self.focused_app()
+                .flash(format!("Switched to session: {target_title}"));
+            return;
+        }
+        let open = match OpenSession::load(target_id, &self.ctx.storage) {
+            Ok(open) => open,
+            Err(e) => {
+                self.sessions[idx]
+                    .app
+                    .flash(format!("Failed to load session: {e}"));
+                return;
+            }
+        };
+        let (slot, reason) = self.slots.get_or_fallback(&open.session.model);
+        self.swap_session_in_place(idx, open, slot);
+        let flash = reason.unwrap_or_else(|| format!("Switched to session: {target_title}"));
+        self.sessions[idx].app.flash(flash);
     }
 
     /// Handles one input event plus any leftover produced while coalescing
@@ -1862,12 +1919,6 @@ impl<'t> EventLoop<'t> {
                 }
             }
             Action::RefreshProvider { slug } => self.refresh_provider(slug),
-            Action::AssignTier(spec, tier) => {
-                maki_providers::model_registry::set_and_persist(spec, tier, &self.ctx.storage);
-            }
-            Action::UnassignTier(spec, tier) => {
-                maki_providers::model_registry::unset_and_persist(&spec, tier, &self.ctx.storage);
-            }
             Action::Compact(instructions) => {
                 let rt = &mut self.sessions[idx];
                 rt.reset_run_notifications();
@@ -1876,11 +1927,6 @@ impl<'t> EventLoop<'t> {
                     run_id,
                     instructions,
                 }));
-            }
-            Action::Checkpoint => {
-                let rt = &mut self.sessions[idx];
-                let run_id = rt.app.run_id;
-                rt.handles.queue.push(QueueItem::Checkpoint { run_id });
             }
             Action::ToggleMcp(server_name, enabled) => {
                 self.sessions[idx].handles.send_mcp(McpCommand::Toggle {
@@ -1919,11 +1965,8 @@ impl<'t> EventLoop<'t> {
             }
             Action::EditInputInEditor => {
                 let current_text = self.sessions[idx].app.input_box.buffer.value();
-                let result = {
-                    let _pause = self.input.pause();
-                    terminal::edit_temp_content(&current_text, self.terminal)
-                };
-                self.focus.on_resume();
+                let result =
+                    self.with_paused_terminal(|t| terminal::edit_temp_content(&current_text, t));
                 match result {
                     Ok(edited) => self.sessions[idx].app.input_box.set_input(edited),
                     Err(e) => self.sessions[idx].app.flash(e),
@@ -1938,29 +1981,18 @@ impl<'t> EventLoop<'t> {
                 );
             }
             Action::PreparePack(command) => self.start_pack(idx, command),
-            Action::Suspend => {
-                let _pause = self.input.pause();
-                terminal::suspend(self.terminal);
-                self.focus.on_resume();
-            }
-            Action::RenameSession(messages) => {
-                self.sessions[idx].handles.queue.push(QueueItem::Rename {
-                    messages,
-                    run_id: self.sessions[idx].app.run_id,
-                });
-            }
+            Action::Suspend => self.with_paused_terminal(terminal::suspend),
             Action::RefreshModels => self.refresh_models(),
             Action::RefreshUsage => self.refresh_usage(),
-            Action::Quit => {}
-            Action::EditSystemPrompt => match maki_storage::paths::config_dir() {
+            Action::EditPromptOverride { file, seed } => match maki_storage::paths::config_dir() {
                 Ok(config_dir) => {
-                    let path = config_dir.join(maki_agent::prompt::USER_SYSTEM_PROMPT_FILE);
+                    let path = config_dir.join(file);
                     if !path.exists()
-                        && let Err(e) = std::fs::write(&path, maki_agent::prompt::SYSTEM_PROMPT)
+                        && let Err(e) = std::fs::write(&path, seed)
                     {
                         self.sessions[idx]
                             .app
-                            .flash(format!("Failed to create system.md: {e}"));
+                            .flash(format!("Failed to create {file}: {e}"));
                         return;
                     }
                     self.open_editor(idx, &path);
@@ -1970,33 +2002,7 @@ impl<'t> EventLoop<'t> {
                     .app
                     .flash(format!("Failed to get config directory: {e}")),
             },
-            Action::EditSlotOverride(slot) => {
-                let Some(file) = maki_agent::prompt::slot_override_file(slot) else {
-                    return;
-                };
-                match maki_storage::paths::config_dir() {
-                    Ok(config_dir) => {
-                        let path = config_dir.join(file);
-                        if !path.exists() {
-                            let seed = slot
-                                .default_content()
-                                .map(str::to_string)
-                                .unwrap_or_default();
-                            if let Err(e) = std::fs::write(&path, seed) {
-                                self.sessions[idx]
-                                    .app
-                                    .flash(format!("Failed to create {file}: {e}"));
-                                return;
-                            }
-                        }
-                        self.open_editor(idx, &path);
-                        self.refresh_prompt_overrides(idx);
-                    }
-                    Err(e) => self.sessions[idx]
-                        .app
-                        .flash(format!("Failed to get config directory: {e}")),
-                }
-            }
+            Action::ShiftSession(delta) => self.shift_session(idx, delta),
             Action::RunLogsCommand => {
                 let settings = crate::components::settings_picker::UserSettings::load();
                 let session_id = self.sessions[idx].app.state.session.id.to_string();
@@ -2010,15 +2016,12 @@ impl<'t> EventLoop<'t> {
                     }
                 };
                 let log_path_str = log_path.to_string_lossy();
-                let cmd_string = logs_command(settings.log_command.as_deref());
-                let cmd_string = cmd_string
+                let cmd_string = logs_command(settings.log_command.as_deref())
                     .replace("<path>", &log_path_str)
                     .replace("alog", &log_path_str)
                     .replace("{}", &log_path_str);
-                let result = {
-                    let _pause = self.input.pause();
-                    terminal::run_shell_command(&cmd_string, self.terminal)
-                };
+                let result =
+                    self.with_paused_terminal(|t| terminal::run_shell_command(&cmd_string, t));
                 if let Err(e) = result {
                     self.sessions[idx].app.flash(e);
                 }
