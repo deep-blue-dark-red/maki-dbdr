@@ -4,7 +4,6 @@ use std::{env, thread};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use isahc::ReadResponseExt;
-use isahc::config::{Configurable, VersionNegotiation};
 use maki_storage::StateDir;
 use maki_storage::auth::{OAuthTokens, delete_tokens, load_tokens, now_millis, save_tokens};
 use serde::Deserialize;
@@ -56,15 +55,7 @@ struct TokenResponse {
 }
 
 fn http_client(timeout: Duration) -> Result<isahc::HttpClient, AgentError> {
-    isahc::HttpClient::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(timeout)
-        // curl carries http2 for OTLP.
-        .version_negotiation(VersionNegotiation::http11())
-        .build()
-        .map_err(|e| AgentError::Config {
-            message: format!("http client: {e}"),
-        })
+    crate::providers::http_client_short(CONNECT_TIMEOUT, timeout, None)
 }
 
 fn extract_account_id(token: &str) -> Option<String> {

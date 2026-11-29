@@ -1,5 +1,5 @@
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use flume::Sender;
@@ -10,8 +10,11 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use tracing::{debug, warn};
 
-use super::{ResolvedAuth, SseLine, next_sse_event, sort_models, sse_error_sniff};
-use crate::model::Model;
+use super::{
+    KeyHeader, KeyPool, KeyRotation, ResolvedAuth, SseLine, Timeouts, key_rotation, next_sse_event,
+    sort_models, sse_error_sniff, with_prefix,
+};
+use crate::model::{Model, ModelInfo};
 use crate::{
     AgentError, ContentBlock, Message, ProviderEvent, Role, StopReason, StreamResponse, TokenUsage,
 };
@@ -117,14 +120,8 @@ impl OpenAiCompatProvider {
         content_type: &str,
         body: &[u8],
     ) -> Result<String, AgentError> {
-        let mut builder = Request::builder()
-            .method("POST")
-            .uri(url)
-            .header("user-agent", super::user_agent());
-        for (key, value) in &auth.headers {
-            builder = builder.header(key.as_str(), value.as_str());
-        }
-        let request = builder
+        let request = self
+            .build_request("POST", url, auth)
             .header("content-type", content_type)
             .body(body.to_vec())?;
         maki_storage::net_log::log_http_request("provider_http_post", &request);
@@ -200,16 +197,13 @@ impl OpenAiCompatProvider {
         event_tx: &Sender<ProviderEvent>,
         auth: &ResolvedAuth,
     ) -> Result<StreamResponse, AgentError> {
-        let json_body = serde_json::to_vec(body)?;
         let url = format!("{}{}", self.base_url(auth), "/chat/completions");
-        let mut request = self
+        let mut builder = self
             .build_request("POST", &url, auth)
             .header("content-type", "application/json");
         for &(key, value) in extra_headers {
-            request = request.header(key, value);
+            builder = builder.header(key, value);
         }
-
-        let request = request.body(json_body)?;
 
         debug!(
             model = %model.id,
@@ -217,20 +211,16 @@ impl OpenAiCompatProvider {
             "sending API request"
         );
 
-        let response = super::send_api_request(
+        super::post_sse(
             &self.client,
-            request,
+            builder,
             body,
             &crate::cache_guard::OPENAI_CHAT,
+            event_tx,
+            self.stream_timeout,
+            parse_sse,
         )
-        .await?;
-        let status = response.status().as_u16();
-
-        if status == 200 {
-            super::sse_captured!(response, event_tx, self.stream_timeout, parse_sse)
-        } else {
-            Err(AgentError::from_response(response).await)
-        }
+        .await
     }
 
     /// Parses the `data` array served at `{base}{path}`, keeping the entries
@@ -305,30 +295,146 @@ impl OpenAiCompatProvider {
     }
 }
 
-/// The prologue every chat-completions `stream_message` opens with: auth
-/// snapshot, prefixed system prompt, wire body. It becomes an inherent method
-/// per provider struct, expanded in the provider's own module because the
-/// fields it reads are module-private, so each call site stays one line.
-macro_rules! impl_stream_body {
-    ($provider:ident) => {
-        impl $provider {
-            fn stream_body(
-                &self,
-                auth: &::std::sync::Mutex<$crate::providers::ResolvedAuth>,
-                model: &$crate::model::Model,
-                messages: &[$crate::Message],
-                system: &str,
-                tools: &::serde_json::Value,
-            ) -> ($crate::providers::ResolvedAuth, ::serde_json::Value) {
-                let auth = auth.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                let mut buf = String::new();
-                let system = $crate::providers::with_prefix(&self.system_prefix, system, &mut buf);
-                (auth, self.compat.build_body(model, messages, system, tools))
-            }
-        }
-    };
+/// Bundled OpenAI-compatible bearer transport state shared by all native
+/// chat-completions providers (auth lock, optional key rotation pool, and
+/// optional system prompt prefix).
+pub(crate) struct CompatClient {
+    compat: OpenAiCompatProvider,
+    auth: Arc<Mutex<ResolvedAuth>>,
+    key_pool: Option<KeyPool>,
+    system_prefix: Option<String>,
 }
-pub(crate) use impl_stream_body;
+
+impl CompatClient {
+    pub(crate) fn new(
+        config: &'static OpenAiCompatConfig,
+        timeouts: Timeouts,
+    ) -> Result<Self, AgentError> {
+        let pool = KeyPool::resolve(config.slug, config.api_key_env)?;
+        let auth = ResolvedAuth::bearer(config.slug, pool.current())?;
+        Self::from_parts(config, Arc::new(Mutex::new(auth)), Some(pool), timeouts)
+    }
+
+    pub(crate) fn new_with_resolved_base_url(
+        config: &'static OpenAiCompatConfig,
+        timeouts: Timeouts,
+    ) -> Result<Self, AgentError> {
+        let pool = KeyPool::resolve(config.slug, config.api_key_env)?;
+        let mut auth = ResolvedAuth::bearer(config.slug, pool.current())?;
+        let providers = maki_config::providers::ProvidersConfig::load_or_default();
+        if let Some(url) =
+            maki_config::providers::resolve_base_url(config.slug, providers.get(config.slug))
+        {
+            auth.base_url = Some(url);
+        }
+        Self::from_parts(config, Arc::new(Mutex::new(auth)), Some(pool), timeouts)
+    }
+
+    pub(crate) fn with_auth(
+        config: &'static OpenAiCompatConfig,
+        auth: Arc<Mutex<ResolvedAuth>>,
+        timeouts: Timeouts,
+    ) -> Result<Self, AgentError> {
+        Self::from_parts(config, auth, None, timeouts)
+    }
+
+    pub(crate) fn from_parts(
+        config: &'static OpenAiCompatConfig,
+        auth: Arc<Mutex<ResolvedAuth>>,
+        key_pool: Option<KeyPool>,
+        timeouts: Timeouts,
+    ) -> Result<Self, AgentError> {
+        Ok(Self {
+            compat: OpenAiCompatProvider::new(config, timeouts)?,
+            auth,
+            key_pool,
+            system_prefix: None,
+        })
+    }
+
+    pub(crate) fn with_system_prefix(mut self, prefix: Option<String>) -> Self {
+        self.system_prefix = prefix;
+        self
+    }
+
+    pub(crate) fn compat(&self) -> &OpenAiCompatProvider {
+        &self.compat
+    }
+
+    pub(crate) fn auth_lock(&self) -> &Arc<Mutex<ResolvedAuth>> {
+        &self.auth
+    }
+
+    pub(crate) fn auth_snapshot(&self) -> ResolvedAuth {
+        self.auth.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub(crate) fn system_prefix(&self) -> &Option<String> {
+        &self.system_prefix
+    }
+
+    pub(crate) fn stream_body(
+        &self,
+        model: &Model,
+        messages: &[Message],
+        system: &str,
+        tools: &Value,
+    ) -> (ResolvedAuth, Value) {
+        self.stream_body_with_auth(&self.auth, model, messages, system, tools)
+    }
+
+    pub(crate) fn stream_body_with_auth(
+        &self,
+        auth: &Mutex<ResolvedAuth>,
+        model: &Model,
+        messages: &[Message],
+        system: &str,
+        tools: &Value,
+    ) -> (ResolvedAuth, Value) {
+        let auth = auth.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut buf = String::new();
+        let system = with_prefix(&self.system_prefix, system, &mut buf);
+        (auth, self.compat.build_body(model, messages, system, tools))
+    }
+
+    pub(crate) async fn do_stream(
+        &self,
+        model: &Model,
+        extra_headers: &[(&str, &str)],
+        body: &Value,
+        event_tx: &Sender<ProviderEvent>,
+        auth: &ResolvedAuth,
+    ) -> Result<StreamResponse, AgentError> {
+        self.compat
+            .do_stream(model, extra_headers, body, event_tx, auth)
+            .await
+    }
+
+    pub(crate) async fn list_models(&self) -> Result<Vec<ModelInfo>, AgentError> {
+        let auth = self.auth_snapshot();
+        self.compat.do_list_models(&auth).await
+    }
+
+    pub(crate) async fn fetch_and_parse_models(
+        &self,
+        path: &str,
+        parse_fn: impl Fn(&Value) -> Option<ModelInfo>,
+    ) -> Result<Vec<ModelInfo>, AgentError> {
+        let auth = self.auth_snapshot();
+        self.compat
+            .fetch_and_parse_models(&auth, path, parse_fn)
+            .await
+    }
+
+    pub(crate) async fn get_text(&self, url: &str) -> Result<String, AgentError> {
+        let auth = self.auth_snapshot();
+        self.compat.get_text(&auth, url).await
+    }
+
+    pub(crate) fn keys(&self) -> Option<KeyRotation<'_>> {
+        key_rotation(&self.key_pool, &self.auth, KeyHeader::Bearer)
+    }
+}
 
 pub fn convert_messages(messages: &[Message], system: &str) -> Vec<Value> {
     let mut out = vec![json!({"role": "system", "content": system})];

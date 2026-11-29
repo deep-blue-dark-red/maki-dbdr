@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use isahc::ReadResponseExt;
-use isahc::config::{Configurable, RedirectPolicy, VersionNegotiation};
+use isahc::config::RedirectPolicy;
 use maki_storage::auth::now_millis;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
@@ -184,14 +184,11 @@ fn curated_fallback() -> Vec<CachedModel> {
 }
 
 fn fetch_catalog(access: &str) -> FetchOutcome {
-    let client = match isahc::HttpClient::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(FETCH_TIMEOUT)
-        .redirect_policy(RedirectPolicy::None)
-        // curl carries http2 for OTLP.
-        .version_negotiation(VersionNegotiation::http11())
-        .build()
-    {
+    let client = match crate::providers::http_client_short(
+        CONNECT_TIMEOUT,
+        FETCH_TIMEOUT,
+        Some(RedirectPolicy::None),
+    ) {
         Ok(client) => client,
         Err(_) => return FetchOutcome::Transient,
     };

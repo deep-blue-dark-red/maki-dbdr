@@ -15,7 +15,7 @@ use crate::spec::{
 use crate::{AgentError, Message, ProviderEvent, RequestOptions, StreamResponse};
 use maki_storage::id::SessionRef;
 
-use super::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider, impl_stream_body};
+use super::openai_compat::{CompatClient, OpenAiCompatConfig};
 use super::{ResolvedAuth, Timeouts, google};
 
 const HOST_ENV: &str = "APERTURE_HOST";
@@ -208,10 +208,8 @@ fn native_route_model(model: &Model, spec: &'static ProviderSpec, bare_model_id:
 }
 
 pub struct Aperture {
-    compat: OpenAiCompatProvider,
-    auth: Arc<Mutex<ResolvedAuth>>,
+    client: CompatClient,
     timeouts: Timeouts,
-    system_prefix: Option<String>,
     overrides: Overrides,
 }
 
@@ -239,16 +237,16 @@ impl Aperture {
         overrides: Overrides,
     ) -> Result<Self, AgentError> {
         Ok(Self {
-            compat: OpenAiCompatProvider::new(&CONFIG, timeouts)?,
-            auth,
+            client: CompatClient::with_auth(&CONFIG, auth, timeouts)?,
             timeouts,
-            system_prefix: None,
             overrides,
         })
     }
 
     pub(crate) fn with_system_prefix(mut self, prefix: Option<String>) -> Self {
-        self.system_prefix = prefix.filter(|s| !s.is_empty());
+        self.client = self
+            .client
+            .with_system_prefix(prefix.filter(|s| !s.is_empty()));
         self
     }
 }
@@ -349,8 +347,6 @@ fn apply_adjustments(model: &mut Model, overrides: &Overrides) {
     model.supports_vision_override = ov.supports_vision.or(model.supports_vision_override);
 }
 
-impl_stream_body!(Aperture);
-
 impl Provider for Aperture {
     fn stream_message<'a>(
         &'a self,
@@ -366,11 +362,12 @@ impl Provider for Aperture {
             let (provider_id, model_id) = model.id.split_once('/').unwrap_or(("", &model.id));
             let ov = merged_override(&self.overrides, provider_id, model_id);
             let spec = routed_spec(provider_id, &ov);
-            let auth = routed_auth(&self.auth, &path_prefix(spec, &ov));
+            let auth = routed_auth(self.client.auth_lock(), &path_prefix(spec, &ov));
             if let Some(spec) = spec
                 && let Some(native) = spec.native
             {
-                let provider = (native.with_auth)(auth, self.timeouts, self.system_prefix.clone())?;
+                let provider =
+                    (native.with_auth)(auth, self.timeouts, self.client.system_prefix().clone())?;
                 let request_model = native_route_model(model, spec, model_id);
                 return provider
                     .stream_message(
@@ -384,8 +381,10 @@ impl Provider for Aperture {
                     )
                     .await;
             }
-            let (auth, body) = self.stream_body(&auth, model, messages, system, tools);
-            self.compat
+            let (auth, body) = self
+                .client
+                .stream_body_with_auth(&auth, model, messages, system, tools);
+            self.client
                 .do_stream(model, &[], &body, event_tx, &auth)
                 .await
         })
@@ -393,10 +392,11 @@ impl Provider for Aperture {
 
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
         Box::pin(async move {
-            let auth = self.auth.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let auth = self.client.auth_snapshot();
             let base = auth.base_url.as_deref().unwrap_or("");
             let text = self
-                .compat
+                .client
+                .compat()
                 .get_text(&auth, &format!("{base}{DEFAULT_PATH_PREFIX}/models"))
                 .await?;
             let body: Value = serde_json::from_str(&text)?;
@@ -411,9 +411,9 @@ impl Provider for Aperture {
             if let Some(spec) = routed_spec(provider_id, &ov)
                 && let Some(native) = spec.native
                 && let Ok(routed) = (native.with_auth)(
-                    routed_auth(&self.auth, &path_prefix(Some(spec), &ov)),
+                    routed_auth(self.client.auth_lock(), &path_prefix(Some(spec), &ov)),
                     self.timeouts,
-                    self.system_prefix.clone(),
+                    self.client.system_prefix().clone(),
                 )
             {
                 let full_id = std::mem::replace(&mut model.id, model_id);

@@ -16,10 +16,8 @@ use crate::spec::{
 };
 use crate::{AgentError, Message, ProviderEvent, RequestOptions, StreamResponse, dialect};
 
-use super::openai_compat::{
-    MODELS_PATH, OpenAiCompatConfig, OpenAiCompatProvider, impl_stream_body,
-};
-use super::{KeyHeader, KeyPool, KeyRotation, ResolvedAuth, Timeouts, key_rotation};
+use super::openai_compat::{CompatClient, MODELS_PATH, OpenAiCompatConfig};
+use super::{KeyRotation, ResolvedAuth, Timeouts};
 
 const REFERER: &str = "https://maki.sh";
 const APP_TITLE: &str = "maki";
@@ -108,41 +106,22 @@ fn create_with_auth(
 
 inventory::submit!(SPEC.config_row());
 
-pub struct Requesty {
-    compat: OpenAiCompatProvider,
-    auth: Arc<Mutex<ResolvedAuth>>,
-    key_pool: Option<KeyPool>,
-    system_prefix: Option<String>,
-}
+pub struct Requesty(CompatClient);
 
 impl Requesty {
-    pub fn new(timeouts: super::Timeouts) -> Result<Self, AgentError> {
-        let pool = KeyPool::resolve(CONFIG.slug, CONFIG.api_key_env)?;
-        Ok(Self {
-            compat: OpenAiCompatProvider::new(&CONFIG, timeouts)?,
-            auth: Arc::new(Mutex::new(ResolvedAuth::bearer(
-                CONFIG.slug,
-                pool.current(),
-            )?)),
-            key_pool: Some(pool),
-            system_prefix: None,
-        })
+    pub fn new(timeouts: Timeouts) -> Result<Self, AgentError> {
+        Ok(Self(CompatClient::new(&CONFIG, timeouts)?))
     }
 
     pub(crate) fn with_auth(
         auth: Arc<Mutex<ResolvedAuth>>,
-        timeouts: super::Timeouts,
+        timeouts: Timeouts,
     ) -> Result<Self, AgentError> {
-        Ok(Self {
-            compat: OpenAiCompatProvider::new(&CONFIG, timeouts)?,
-            auth,
-            key_pool: None,
-            system_prefix: None,
-        })
+        Ok(Self(CompatClient::with_auth(&CONFIG, auth, timeouts)?))
     }
 
     pub(crate) fn with_system_prefix(mut self, prefix: Option<String>) -> Self {
-        self.system_prefix = prefix;
+        self.0 = self.0.with_system_prefix(prefix);
         self
     }
 }
@@ -229,8 +208,6 @@ fn merge_models(managed: Vec<ModelInfo>, catalog: Vec<ModelInfo>) -> Vec<ModelIn
     merged
 }
 
-impl_stream_body!(Requesty);
-
 impl Provider for Requesty {
     fn stream_message<'a>(
         &'a self,
@@ -243,7 +220,7 @@ impl Provider for Requesty {
         _session_id: Option<&'a SessionRef>,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async move {
-            let (auth, mut body) = self.stream_body(&self.auth, model, messages, system, tools);
+            let (auth, mut body) = self.0.stream_body(model, messages, system, tools);
 
             // Requesty only inserts Anthropic cache breakpoints when asked to.
             // Without this flag Claude pays full input price every turn.
@@ -255,7 +232,7 @@ impl Provider for Requesty {
             }
 
             let extra_headers = [("HTTP-Referer", REFERER), ("X-Title", APP_TITLE)];
-            self.compat
+            self.0
                 .do_stream(model, &extra_headers, &body, event_tx, &auth)
                 .await
         })
@@ -263,13 +240,15 @@ impl Provider for Requesty {
 
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
         Box::pin(async move {
-            let auth = self.auth.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let auth = self.0.auth_snapshot();
             // Both listings at once: the picker only shows up once the slowest
             // provider answers, so back to back round trips here cost everyone.
             let (managed, catalog) = futures_lite::future::zip(
-                self.compat
+                self.0
+                    .compat()
                     .fetch_and_parse_models(&auth, MANAGED_MODELS_PATH, parse_model),
-                self.compat
+                self.0
+                    .compat()
                     .fetch_and_parse_models(&auth, MODELS_PATH, parse_model),
             )
             .await;
@@ -289,7 +268,7 @@ impl Provider for Requesty {
     }
 
     fn keys(&self) -> Option<KeyRotation<'_>> {
-        key_rotation(&self.key_pool, &self.auth, KeyHeader::Bearer)
+        self.0.keys()
     }
 }
 

@@ -20,8 +20,8 @@ use crate::{
     AgentError, Message, ProviderEvent, RequestOptions, StreamResponse, ThinkingConfig, dialect,
 };
 
-use super::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider, impl_stream_body};
-use super::{KeyHeader, KeyPool, KeyRotation, ResolvedAuth, Timeouts, key_rotation};
+use super::openai_compat::{CompatClient, OpenAiCompatConfig};
+use super::{KeyRotation, ResolvedAuth, Timeouts};
 
 const PAD: &str = "";
 const REASONER_ID: &str = "deepseek-reasoner";
@@ -154,46 +154,25 @@ impl From<BalanceResponse> for ProviderUsage {
     }
 }
 
-pub struct DeepSeek {
-    compat: OpenAiCompatProvider,
-    auth: Arc<Mutex<ResolvedAuth>>,
-    key_pool: Option<KeyPool>,
-    system_prefix: Option<String>,
-}
+pub struct DeepSeek(CompatClient);
 
 impl DeepSeek {
-    pub fn new(timeouts: super::Timeouts) -> Result<Self, AgentError> {
-        let pool = KeyPool::resolve(CONFIG.slug, CONFIG.api_key_env)?;
-        Ok(Self {
-            compat: OpenAiCompatProvider::new(&CONFIG, timeouts)?,
-            auth: Arc::new(Mutex::new(ResolvedAuth::bearer(
-                CONFIG.slug,
-                pool.current(),
-            )?)),
-            key_pool: Some(pool),
-            system_prefix: None,
-        })
+    pub fn new(timeouts: Timeouts) -> Result<Self, AgentError> {
+        Ok(Self(CompatClient::new(&CONFIG, timeouts)?))
     }
 
     pub(crate) fn with_auth(
         auth: Arc<Mutex<ResolvedAuth>>,
-        timeouts: super::Timeouts,
+        timeouts: Timeouts,
     ) -> Result<Self, AgentError> {
-        Ok(Self {
-            compat: OpenAiCompatProvider::new(&CONFIG, timeouts)?,
-            auth,
-            key_pool: None,
-            system_prefix: None,
-        })
+        Ok(Self(CompatClient::with_auth(&CONFIG, auth, timeouts)?))
     }
 
     pub(crate) fn with_system_prefix(mut self, prefix: Option<String>) -> Self {
-        self.system_prefix = prefix;
+        self.0 = self.0.with_system_prefix(prefix);
         self
     }
 }
-
-impl_stream_body!(DeepSeek);
 
 impl Provider for DeepSeek {
     fn stream_message<'a>(
@@ -207,7 +186,7 @@ impl Provider for DeepSeek {
         _session_id: Option<&'a SessionRef>,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async move {
-            let (auth, mut body) = self.stream_body(&self.auth, model, messages, system, tools);
+            let (auth, mut body) = self.0.stream_body(model, messages, system, tools);
 
             if opts.thinking.is_enabled() {
                 body["thinking"] = serde_json::json!({"type": "enabled"});
@@ -221,30 +200,24 @@ impl Provider for DeepSeek {
                 body["thinking"] = serde_json::json!({"type": "disabled"});
             }
 
-            self.compat
-                .do_stream(model, &[], &body, event_tx, &auth)
-                .await
+            self.0.do_stream(model, &[], &body, event_tx, &auth).await
         })
     }
 
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<crate::model::ModelInfo>, AgentError>> {
-        Box::pin(async move {
-            let auth = self.auth.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            self.compat.do_list_models(&auth).await
-        })
+        Box::pin(async move { self.0.list_models().await })
     }
 
     fn fetch_usage(&self) -> BoxFuture<'_, Result<Option<ProviderUsage>, AgentError>> {
         Box::pin(async move {
-            let auth = self.auth.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let body = self.compat.get_text(&auth, BALANCE_URL).await?;
+            let body = self.0.get_text(BALANCE_URL).await?;
             let parsed: BalanceResponse = serde_json::from_str(&body)?;
             Ok(Some(parsed.into()))
         })
     }
 
     fn keys(&self) -> Option<KeyRotation<'_>> {
-        key_rotation(&self.key_pool, &self.auth, KeyHeader::Bearer)
+        self.0.keys()
     }
 }
 

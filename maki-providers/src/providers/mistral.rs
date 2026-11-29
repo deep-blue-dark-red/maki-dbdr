@@ -14,10 +14,8 @@ use crate::spec::{
 };
 use crate::{AgentError, Message, ProviderEvent, RequestOptions, StreamResponse, dialect};
 
-use super::openai_compat::{
-    MODELS_PATH, OpenAiCompatConfig, OpenAiCompatProvider, impl_stream_body,
-};
-use super::{KeyHeader, KeyPool, KeyRotation, ResolvedAuth, Timeouts, key_rotation};
+use super::openai_compat::{CompatClient, MODELS_PATH, OpenAiCompatConfig};
+use super::{KeyRotation, ResolvedAuth, Timeouts};
 
 const SLUG: &str = "mistral";
 const DISPLAY_NAME: &str = "Mistral";
@@ -109,12 +107,7 @@ fn create_with_auth(
 
 inventory::submit!(SPEC.config_row());
 
-pub struct Mistral {
-    compat: OpenAiCompatProvider,
-    auth: Arc<Mutex<ResolvedAuth>>,
-    key_pool: Option<KeyPool>,
-    system_prefix: Option<String>,
-}
+pub struct Mistral(CompatClient);
 
 fn convert_assistant_messages_in_place(messages: &mut Value) {
     if let Some(msgs) = messages.as_array_mut() {
@@ -159,35 +152,22 @@ fn convert_assistant_messages_in_place(messages: &mut Value) {
 }
 
 impl Mistral {
-    pub fn new(timeouts: super::Timeouts) -> Result<Self, AgentError> {
-        let pool = KeyPool::resolve("mistral", CONFIG.api_key_env)?;
-        Ok(Self {
-            compat: OpenAiCompatProvider::new(&CONFIG, timeouts)?,
-            auth: Arc::new(Mutex::new(ResolvedAuth::bearer("mistral", pool.current())?)),
-            key_pool: Some(pool),
-            system_prefix: None,
-        })
+    pub fn new(timeouts: Timeouts) -> Result<Self, AgentError> {
+        Ok(Self(CompatClient::new(&CONFIG, timeouts)?))
     }
 
     pub(crate) fn with_auth(
         auth: Arc<Mutex<ResolvedAuth>>,
-        timeouts: super::Timeouts,
+        timeouts: Timeouts,
     ) -> Result<Self, AgentError> {
-        Ok(Self {
-            compat: OpenAiCompatProvider::new(&CONFIG, timeouts)?,
-            auth,
-            key_pool: None,
-            system_prefix: None,
-        })
+        Ok(Self(CompatClient::with_auth(&CONFIG, auth, timeouts)?))
     }
 
     pub(crate) fn with_system_prefix(mut self, prefix: Option<String>) -> Self {
-        self.system_prefix = prefix;
+        self.0 = self.0.with_system_prefix(prefix);
         self
     }
 }
-
-impl_stream_body!(Mistral);
 
 impl Provider for Mistral {
     fn stream_message<'a>(
@@ -201,7 +181,7 @@ impl Provider for Mistral {
         session_id: Option<&'a SessionRef>,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async move {
-            let (auth, mut body) = self.stream_body(&self.auth, model, messages, system, tools);
+            let (auth, mut body) = self.0.stream_body(model, messages, system, tools);
             opts.thinking
                 .apply_reasoning_effort(&mut body, &dialect::HIGH_ONLY, model);
             // Convert assistant messages to Mistral's expected format with thinking content
@@ -211,7 +191,7 @@ impl Provider for Mistral {
             if let Some(session_id) = session_id {
                 extra_headers.push(("x-affinity", session_id.as_str()));
             }
-            self.compat
+            self.0
                 .do_stream(model, &extra_headers, &body, event_tx, &auth)
                 .await
         })
@@ -219,9 +199,8 @@ impl Provider for Mistral {
 
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<crate::model::ModelInfo>, AgentError>> {
         Box::pin(async move {
-            let auth = self.auth.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            self.compat
-                .fetch_and_parse_models(&auth, MODELS_PATH, |m| {
+            self.0
+                .fetch_and_parse_models(MODELS_PATH, |m| {
                     // Filter: only completion_chat capable models
                     let has_completion_chat = m
                         .get("capabilities")
@@ -265,7 +244,7 @@ impl Provider for Mistral {
     }
 
     fn keys(&self) -> Option<KeyRotation<'_>> {
-        key_rotation(&self.key_pool, &self.auth, KeyHeader::Bearer)
+        self.0.keys()
     }
 
     fn adjust_model(&self, model: &mut Model) {

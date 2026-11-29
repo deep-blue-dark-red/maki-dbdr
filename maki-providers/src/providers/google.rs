@@ -232,23 +232,19 @@ impl Google {
     ) -> Result<StreamResponse, AgentError> {
         let body = self.build_body(model, messages, system, tools, thinking);
         let url = self.stream_url(&model.id);
-        let json_body = serde_json::to_vec(&body)?;
-
-        let request = self
+        let builder = self
             .build_request("POST", &url)
-            .header("content-type", "application/json")
-            .body(json_body)?;
-
-        let response =
-            super::send_api_request(&self.client, request, &body, &crate::cache_guard::GOOGLE)
-                .await?;
-        let status = response.status().as_u16();
-
-        if status == 200 {
-            super::sse_captured!(response, event_tx, self.stream_timeout, parse_sse)
-        } else {
-            Err(AgentError::from_response(response).await)
-        }
+            .header("content-type", "application/json");
+        super::post_sse(
+            &self.client,
+            builder,
+            &body,
+            &crate::cache_guard::GOOGLE,
+            event_tx,
+            self.stream_timeout,
+            parse_sse,
+        )
+        .await
     }
 }
 

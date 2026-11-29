@@ -1,21 +1,29 @@
 use std::sync::{Arc, Mutex};
 
 use flume::Sender;
-use maki_storage::StateDir;
 use maki_storage::id::SessionRef;
 use serde_json::{Value, json};
-use tracing::{debug, warn};
 
 use crate::model::Model;
 use crate::provider::{BoxFuture, Provider};
 use crate::providers::openai::responses;
 use crate::providers::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
-use crate::providers::{ResolvedAuth, refreshed_tokens};
+use crate::providers::{OAuthAuth, OAuthSpec, ResolvedAuth};
 use crate::{
     AgentError, Message, ProviderEvent, ProviderUsage, RequestOptions, StreamResponse, dialect,
 };
 
 use super::{auth, catalog};
+
+static OAUTH_SPEC: OAuthSpec = OAuthSpec {
+    provider: auth::PROVIDER,
+    display_name: "xAI",
+    is_oauth: auth::is_oauth,
+    resolve: auth::resolve,
+    refresh_tokens: auth::refresh_tokens,
+    build_oauth_resolved: auth::build_oauth_resolved,
+    on_rejected: Some(catalog::invalidate),
+};
 
 static CONFIG: OpenAiCompatConfig = OpenAiCompatConfig {
     slug: super::SLUG,
@@ -30,19 +38,15 @@ const ENCRYPTED_REASONING: &str = "reasoning.encrypted_content";
 
 pub struct Xai {
     compat: OpenAiCompatProvider,
-    auth: Arc<Mutex<ResolvedAuth>>,
-    storage: Option<StateDir>,
+    oauth: OAuthAuth,
     system_prefix: Option<String>,
 }
 
 impl Xai {
     pub fn new(timeouts: crate::providers::Timeouts) -> Result<Self, AgentError> {
-        let storage = StateDir::resolve()?;
-        let resolved = auth::resolve(&storage)?;
         Ok(Self {
             compat: OpenAiCompatProvider::new(&CONFIG, timeouts)?,
-            auth: Arc::new(Mutex::new(resolved)),
-            storage: Some(storage),
+            oauth: OAuthAuth::new(&OAUTH_SPEC)?,
             system_prefix: None,
         })
     }
@@ -53,8 +57,7 @@ impl Xai {
     ) -> Result<Self, AgentError> {
         Ok(Self {
             compat: OpenAiCompatProvider::new(&CONFIG, timeouts)?,
-            auth,
-            storage: None,
+            oauth: OAuthAuth::external(&OAUTH_SPEC, auth),
             system_prefix: None,
         })
     }
@@ -65,44 +68,11 @@ impl Xai {
     }
 
     fn current_auth(&self) -> ResolvedAuth {
-        self.auth.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.oauth.current()
     }
 
     fn is_oauth(&self) -> bool {
-        self.storage.as_ref().is_some_and(auth::is_oauth)
-    }
-
-    async fn refresh_oauth(&self) -> Result<(), AgentError> {
-        let storage = self.storage.clone().ok_or_else(|| AgentError::Config {
-            message: "OAuth refresh not available for externally-managed auth".into(),
-        })?;
-        let rejected = self
-            .auth
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .access_token()
-            .map(str::to_owned);
-        let resolved = smol::unblock(move || {
-            match refreshed_tokens(
-                &storage,
-                auth::PROVIDER,
-                rejected.as_deref(),
-                auth::refresh_tokens,
-            ) {
-                Ok(fresh) => auth::build_oauth_resolved(&fresh),
-                Err(e) if e.is_credential_rejection() => {
-                    warn!(error = %e, "xAI OAuth refresh rejected, clearing stale tokens");
-                    let _ = maki_storage::auth::delete_tokens(&storage, auth::PROVIDER);
-                    catalog::invalidate();
-                    Err(e)
-                }
-                Err(e) => Err(e),
-            }
-        })
-        .await?;
-        *self.auth.lock().unwrap_or_else(|e| e.into_inner()) = resolved;
-        debug!("refreshed xAI OAuth token");
-        Ok(())
+        self.oauth.is_oauth()
     }
 
     async fn with_oauth_retry<T, F, Fut>(&self, f: F) -> Result<T, AgentError>
@@ -110,14 +80,7 @@ impl Xai {
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = Result<T, AgentError>>,
     {
-        let result = f().await;
-        if self.is_oauth()
-            && matches!(&result, Err(e) if e.is_auth_error())
-            && self.refresh_oauth().await.is_ok()
-        {
-            return f().await;
-        }
-        result
+        self.oauth.with_retry(f).await
     }
 }
 
@@ -218,8 +181,10 @@ impl Provider for Xai {
                 return self
                     .with_oauth_retry(|| async {
                         let auth = self.current_auth();
-                        let access = bearer_token(&auth).ok_or_else(|| AgentError::Config {
-                            message: "xAI OAuth token missing from resolved auth".into(),
+                        let access = auth.access_token().map(str::to_owned).ok_or_else(|| {
+                            AgentError::Config {
+                                message: "xAI OAuth token missing from resolved auth".into(),
+                            }
                         })?;
                         smol::unblock(move || catalog::list_models(&access, false)).await
                     })
@@ -240,7 +205,7 @@ impl Provider for Xai {
     fn refresh_auth(&self) -> BoxFuture<'_, Result<(), AgentError>> {
         Box::pin(async {
             if self.is_oauth() {
-                self.refresh_oauth().await
+                self.oauth.refresh().await
             } else {
                 Ok(())
             }
@@ -248,15 +213,7 @@ impl Provider for Xai {
     }
 
     fn reload_auth(&self) -> BoxFuture<'_, Result<(), AgentError>> {
-        Box::pin(async {
-            let Some(storage) = self.storage.clone() else {
-                return Ok(());
-            };
-            let resolved = smol::unblock(move || auth::resolve(&storage)).await?;
-            *self.auth.lock().unwrap_or_else(|e| e.into_inner()) = resolved;
-            debug!("reloaded xAI auth from storage");
-            Ok(())
-        })
+        Box::pin(async { self.oauth.reload().await })
     }
 
     fn adjust_model(&self, model: &mut Model) {
@@ -278,18 +235,6 @@ impl Provider for Xai {
             crate::model::ThinkingSupport::No
         });
     }
-}
-
-fn bearer_token(auth: &ResolvedAuth) -> Option<String> {
-    auth.headers.iter().find_map(|(key, value)| {
-        if !key.eq_ignore_ascii_case("authorization") {
-            return None;
-        }
-        value
-            .strip_prefix("Bearer ")
-            .or_else(|| value.strip_prefix("bearer "))
-            .map(ToOwned::to_owned)
-    })
 }
 
 #[cfg(test)]
@@ -353,6 +298,6 @@ mod tests {
             None,
             vec![("authorization".into(), "Bearer tok-123".into())],
         );
-        assert_eq!(bearer_token(&auth).as_deref(), Some("tok-123"));
+        assert_eq!(auth.access_token(), Some("tok-123"));
     }
 }

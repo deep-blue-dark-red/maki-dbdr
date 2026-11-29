@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
 use isahc::ReadResponseExt;
-use isahc::config::{Configurable, RedirectPolicy, VersionNegotiation};
+use isahc::config::RedirectPolicy;
 use maki_storage::StateDir;
 use maki_storage::auth::{OAuthTokens, delete_tokens, load_tokens, now_millis, save_tokens};
 use serde::Deserialize;
@@ -87,16 +87,7 @@ struct DeviceTokenError {
 }
 
 fn http_client(timeout: Duration) -> Result<isahc::HttpClient, AgentError> {
-    isahc::HttpClient::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(timeout)
-        .redirect_policy(RedirectPolicy::None)
-        // curl carries http2 for OTLP.
-        .version_negotiation(VersionNegotiation::http11())
-        .build()
-        .map_err(|e| AgentError::Config {
-            message: format!("http client: {e}"),
-        })
+    crate::providers::http_client_short(CONNECT_TIMEOUT, timeout, Some(RedirectPolicy::None))
 }
 
 fn oauth_form_headers() -> Vec<(&'static str, String)> {

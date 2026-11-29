@@ -242,32 +242,17 @@ impl Copilot {
             body["tools"] = wire_tools;
         }
 
-        let json_body = serde_json::to_vec(&body)?;
-        let request = self
-            .build_post(
-                &auth,
-                CHAT_COMPLETIONS_PATH,
-                Some("conversation-agent"),
-                &body,
-            )?
-            .body(json_body)?;
-        let response = super::send_api_request(
+        let builder = self.build_post(&auth, CHAT_COMPLETIONS_PATH, Some("conversation-agent"));
+        super::post_sse(
             &self.client,
-            request,
+            builder,
             &body,
             &crate::cache_guard::OPENAI_CHAT,
+            event_tx,
+            self.stream_timeout,
+            openai_compat::parse_sse,
         )
-        .await?;
-        if response.status().is_success() {
-            super::sse_captured!(
-                response,
-                event_tx,
-                self.stream_timeout,
-                openai_compat::parse_sse
-            )
-        } else {
-            Err(AgentError::from_response(response).await)
-        }
+        .await
     }
 
     async fn stream_responses(
@@ -325,24 +310,19 @@ impl Copilot {
     ) -> Result<StreamResponse, AgentError> {
         let auth = self.auth().await?;
         let body = messages_body(model, messages, system, tools, thinking);
-        let json_body = serde_json::to_vec(&body)?;
-        let request = self
-            .build_post(&auth, MESSAGES_PATH, Some("conversation-agent"), &body)?
-            .header("anthropic-version", "2023-06-01")
-            .body(json_body)?;
-        let response =
-            super::send_api_request(&self.client, request, &body, &crate::cache_guard::ANTHROPIC)
-                .await?;
-        if response.status().is_success() {
-            super::sse_captured!(
-                response,
-                event_tx,
-                self.stream_timeout,
-                super::anthropic::parse_sse
-            )
-        } else {
-            Err(AgentError::from_response(response).await)
-        }
+        let builder = self
+            .build_post(&auth, MESSAGES_PATH, Some("conversation-agent"))
+            .header("anthropic-version", "2023-06-01");
+        super::post_sse(
+            &self.client,
+            builder,
+            &body,
+            &crate::cache_guard::ANTHROPIC,
+            event_tx,
+            self.stream_timeout,
+            super::anthropic::parse_sse,
+        )
+        .await
     }
 
     fn build_post(
@@ -350,20 +330,15 @@ impl Copilot {
         auth: &CopilotAuth,
         path: &str,
         interaction_type: Option<&str>,
-        body: &Value,
-    ) -> Result<isahc::http::request::Builder, AgentError> {
-        debug!(
-            path,
-            body_bytes = serde_json::to_vec(body)?.len(),
-            "sending Copilot API request"
-        );
-        Ok(copilot_request(
+    ) -> isahc::http::request::Builder {
+        debug!(path, "sending Copilot API request");
+        copilot_request(
             Request::builder()
                 .method("POST")
                 .uri(format!("{}{path}", auth.endpoint)),
             auth,
             interaction_type,
-        ))
+        )
     }
 }
 
@@ -653,25 +628,14 @@ async fn try_discover_api_endpoint(
 }
 
 fn copilot_request(
-    builder: isahc::http::request::Builder,
+    mut builder: isahc::http::request::Builder,
     auth: &CopilotAuth,
     interaction_type: Option<&str>,
 ) -> isahc::http::request::Builder {
-    let builder = builder
-        .header("authorization", format!("Bearer {}", auth.token))
-        .header("content-type", "application/json")
-        .header("editor-version", EDITOR_VERSION_HEADER)
-        .header("x-github-api-version", API_VERSION_HEADER)
-        .header("user-agent", super::user_agent());
-
-    if let Some(interaction_type) = interaction_type {
-        builder
-            .header("x-initiator", "agent")
-            .header("x-interaction-type", interaction_type)
-            .header("openai-intent", interaction_type)
-    } else {
-        builder
+    for (key, value) in copilot_headers(auth, interaction_type) {
+        builder = builder.header(key, value);
     }
+    builder.header("user-agent", super::user_agent())
 }
 
 fn copilot_headers(auth: &CopilotAuth, interaction_type: Option<&str>) -> Vec<(String, String)> {
@@ -693,10 +657,7 @@ fn copilot_headers(auth: &CopilotAuth, interaction_type: Option<&str>) -> Vec<(S
 
 fn copilot_auth_from_resolved(auth: &super::ResolvedAuth) -> Result<CopilotAuth, AgentError> {
     let token = auth
-        .headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-        .and_then(|(_, value)| value.strip_prefix("Bearer "))
+        .access_token()
         .map(str::to_owned)
         .ok_or_else(|| AgentError::Config {
             message: "dynamic Copilot provider missing Bearer authorization header".into(),

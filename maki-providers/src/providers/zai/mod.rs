@@ -10,7 +10,7 @@ use tracing::warn;
 use crate::model::{Model, ModelFamily, ThinkingSupport};
 use crate::provider::{BoxFuture, Provider};
 use crate::providers::aperture::NO_PATH_PREFIX;
-use crate::providers::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider, impl_stream_body};
+use crate::providers::openai_compat::{CompatClient, OpenAiCompatConfig};
 use crate::spec::{
     ApertureRoute, AuthDoc, CatalogDoc, GeneratedDocs, LoginConfig, Native, ProviderSpec,
 };
@@ -19,7 +19,7 @@ use crate::{
     dialect,
 };
 
-use super::{KeyHeader, KeyPool, KeyRotation, ResolvedAuth, Timeouts, key_rotation};
+use super::{KeyRotation, ResolvedAuth, Timeouts};
 
 const SLUG: &str = "zai";
 const DISPLAY_NAME: &str = "Z.AI";
@@ -202,50 +202,32 @@ impl From<QuotaResponse> for ProviderUsage {
 
 inventory::submit!(SPEC.config_row());
 
-pub struct Zai {
-    compat: OpenAiCompatProvider,
-    auth: Arc<Mutex<ResolvedAuth>>,
-    key_pool: Option<KeyPool>,
-    system_prefix: Option<String>,
-}
+pub struct Zai(CompatClient);
 
 impl Zai {
-    pub fn new(timeouts: super::Timeouts) -> Result<Self, AgentError> {
-        let pool = KeyPool::resolve("zai", CONFIG_STANDARD.api_key_env)?;
-        let mut auth = ResolvedAuth::bearer("zai", pool.current())?;
-        let provider_config = maki_config::providers::ProvidersConfig::load_or_default();
-        if let Some(url) =
-            maki_config::providers::resolve_base_url("zai", provider_config.get("zai"))
-        {
-            auth.base_url = Some(url);
-        }
-        Ok(Self {
-            compat: OpenAiCompatProvider::new(&CONFIG_STANDARD, timeouts)?,
-            auth: Arc::new(Mutex::new(auth)),
-            key_pool: Some(pool),
-            system_prefix: None,
-        })
+    pub fn new(timeouts: Timeouts) -> Result<Self, AgentError> {
+        Ok(Self(CompatClient::new_with_resolved_base_url(
+            &CONFIG_STANDARD,
+            timeouts,
+        )?))
     }
 
     pub(crate) fn with_auth(
         auth: Arc<Mutex<ResolvedAuth>>,
-        timeouts: super::Timeouts,
+        timeouts: Timeouts,
     ) -> Result<Self, AgentError> {
-        Ok(Self {
-            compat: OpenAiCompatProvider::new(&CONFIG_STANDARD, timeouts)?,
+        Ok(Self(CompatClient::with_auth(
+            &CONFIG_STANDARD,
             auth,
-            key_pool: None,
-            system_prefix: None,
-        })
+            timeouts,
+        )?))
     }
 
     pub(crate) fn with_system_prefix(mut self, prefix: Option<String>) -> Self {
-        self.system_prefix = prefix;
+        self.0 = self.0.with_system_prefix(prefix);
         self
     }
 }
-
-impl_stream_body!(Zai);
 
 impl Provider for Zai {
     fn stream_message<'a>(
@@ -259,16 +241,12 @@ impl Provider for Zai {
         _session_id: Option<&'a SessionRef>,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async move {
-            let (auth, mut body) = self.stream_body(&self.auth, model, messages, system, tools);
+            let (auth, mut body) = self.0.stream_body(model, messages, system, tools);
             if model.supports_thinking() {
                 opts.thinking
                     .apply_reasoning_effort(&mut body, effort_dialect(model), model);
             }
-            match self
-                .compat
-                .do_stream(model, &[], &body, event_tx, &auth)
-                .await
-            {
+            match self.0.do_stream(model, &[], &body, event_tx, &auth).await {
                 Err(AgentError::Api {
                     status, message, ..
                 }) if permanent_account_error(status, &message) => {
@@ -281,23 +259,19 @@ impl Provider for Zai {
     }
 
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<crate::model::ModelInfo>, AgentError>> {
-        Box::pin(async move {
-            let auth = self.auth.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            self.compat.do_list_models(&auth).await
-        })
+        Box::pin(async move { self.0.list_models().await })
     }
 
     fn fetch_usage(&self) -> BoxFuture<'_, Result<Option<ProviderUsage>, AgentError>> {
         Box::pin(async move {
-            let auth = self.auth.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let body = self.compat.get_text(&auth, QUOTA_LIMIT_URL).await?;
+            let body = self.0.get_text(QUOTA_LIMIT_URL).await?;
             let parsed: QuotaResponse = serde_json::from_str(&body)?;
             Ok(Some(parsed.into()))
         })
     }
 
     fn keys(&self) -> Option<KeyRotation<'_>> {
-        key_rotation(&self.key_pool, &self.auth, KeyHeader::Bearer)
+        self.0.keys()
     }
 
     fn adjust_model(&self, model: &mut Model) {

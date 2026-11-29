@@ -1,12 +1,11 @@
 use std::sync::{Arc, Mutex};
 
 use flume::Sender;
-use maki_storage::StateDir;
 use maki_storage::id::SessionRef;
 use maki_storage::sessions::Effort;
 use serde::Deserialize;
 use serde_json::Value;
-use tracing::{debug, warn};
+use tracing::warn;
 
 use crate::model::{FastSupport, Model, ModelInfo};
 use crate::model_registry;
@@ -19,7 +18,17 @@ use crate::{
 
 use super::auth;
 use crate::providers::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
-use crate::providers::{ResolvedAuth, refreshed_tokens};
+use crate::providers::{OAuthAuth, OAuthSpec, ResolvedAuth};
+
+static OAUTH_SPEC: OAuthSpec = OAuthSpec {
+    provider: auth::PROVIDER,
+    display_name: "OpenAI",
+    is_oauth: auth::is_oauth,
+    resolve: auth::resolve,
+    refresh_tokens: auth::refresh_tokens,
+    build_oauth_resolved: auth::build_oauth_resolved,
+    on_rejected: None,
+};
 
 static CONFIG: OpenAiCompatConfig = OpenAiCompatConfig {
     slug: super::SLUG,
@@ -278,8 +287,7 @@ struct CodexUsageWindow {
 
 pub struct OpenAi {
     compat: OpenAiCompatProvider,
-    auth: Arc<Mutex<ResolvedAuth>>,
-    storage: Option<StateDir>,
+    oauth: OAuthAuth,
     system_prefix: Option<String>,
     /// Env / `providers.toml` override for the platform API, resolved once at
     /// construction. Used by the Responses (codex) path only; ChatGPT Coding
@@ -289,14 +297,12 @@ pub struct OpenAi {
 
 impl OpenAi {
     pub fn new(timeouts: crate::providers::Timeouts) -> Result<Self, AgentError> {
-        let storage = StateDir::resolve()?;
-        let resolved = auth::resolve(&storage)?;
+        let oauth = OAuthAuth::new(&OAUTH_SPEC)?;
         let compat = OpenAiCompatProvider::new(&CONFIG, timeouts)?;
         Ok(Self {
             resolved_base_url: resolve_openai_base_url(),
             compat,
-            auth: Arc::new(Mutex::new(resolved)),
-            storage: Some(storage),
+            oauth,
             system_prefix: None,
         })
     }
@@ -308,8 +314,7 @@ impl OpenAi {
         Ok(Self {
             resolved_base_url: resolve_openai_base_url(),
             compat: OpenAiCompatProvider::new(&CONFIG, timeouts)?,
-            auth,
-            storage: None,
+            oauth: OAuthAuth::external(&OAUTH_SPEC, auth),
             system_prefix: None,
         })
     }
@@ -320,43 +325,11 @@ impl OpenAi {
     }
 
     fn current_auth(&self) -> ResolvedAuth {
-        self.auth.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.oauth.current()
     }
 
     fn is_oauth(&self) -> bool {
-        self.storage.as_ref().is_some_and(auth::is_oauth)
-    }
-
-    async fn refresh_oauth(&self) -> Result<(), AgentError> {
-        let storage = self.storage.clone().ok_or_else(|| AgentError::Config {
-            message: "OAuth refresh not available for externally-managed auth".into(),
-        })?;
-        let rejected = self
-            .auth
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .access_token()
-            .map(str::to_owned);
-        let resolved = smol::unblock(move || {
-            match refreshed_tokens(
-                &storage,
-                auth::PROVIDER,
-                rejected.as_deref(),
-                auth::refresh_tokens,
-            ) {
-                Ok(fresh) => auth::build_oauth_resolved(&fresh),
-                Err(e) if e.is_credential_rejection() => {
-                    warn!(error = %e, "OpenAI OAuth refresh rejected, clearing stale tokens");
-                    let _ = maki_storage::auth::delete_tokens(&storage, auth::PROVIDER);
-                    Err(e)
-                }
-                Err(e) => Err(e),
-            }
-        })
-        .await?;
-        *self.auth.lock().unwrap_or_else(|e| e.into_inner()) = resolved;
-        debug!("refreshed OpenAI OAuth token");
-        Ok(())
+        self.oauth.is_oauth()
     }
 
     async fn with_oauth_retry<T, F, Fut>(&self, f: F) -> Result<T, AgentError>
@@ -364,19 +337,12 @@ impl OpenAi {
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = Result<T, AgentError>>,
     {
-        let result = f().await;
-        if self.is_oauth()
-            && matches!(&result, Err(e) if e.is_auth_error())
-            && self.refresh_oauth().await.is_ok()
-        {
-            return f().await;
-        }
-        result
+        self.oauth.with_retry(f).await
     }
 
     fn codex_auth(&self) -> Result<ResolvedAuth, AgentError> {
         // Prefer OAuth tokens for the ChatGPT Coding Plan backend.
-        if let Some(storage) = self.storage.as_ref()
+        if let Some(storage) = self.oauth.storage()
             && let Some(tokens) = maki_storage::auth::load_tokens(storage, auth::PROVIDER)
         {
             return auth::build_coding_plan_resolved(&tokens);
@@ -592,7 +558,7 @@ impl Provider for OpenAi {
     fn refresh_auth(&self) -> BoxFuture<'_, Result<(), AgentError>> {
         Box::pin(async {
             if self.is_oauth() {
-                self.refresh_oauth().await
+                self.oauth.refresh().await
             } else {
                 Ok(())
             }
@@ -600,15 +566,7 @@ impl Provider for OpenAi {
     }
 
     fn reload_auth(&self) -> BoxFuture<'_, Result<(), AgentError>> {
-        Box::pin(async {
-            let Some(storage) = self.storage.clone() else {
-                return Ok(());
-            };
-            let resolved = smol::unblock(move || auth::resolve(&storage)).await?;
-            *self.auth.lock().unwrap_or_else(|e| e.into_inner()) = resolved;
-            debug!("reloaded OpenAI auth from storage");
-            Ok(())
-        })
+        Box::pin(async { self.oauth.reload().await })
     }
 
     /// An api-key user gets no opinion at all: stamping `Unsupported` here

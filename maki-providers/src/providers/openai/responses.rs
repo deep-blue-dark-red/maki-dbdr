@@ -208,18 +208,14 @@ async fn post_responses(
     base: &str,
     stream_timeout: Duration,
 ) -> Result<StreamResponse, AgentError> {
-    let json_body = serde_json::to_vec(body)?;
     let url = format!("{base}{RESPONSES_PATH}");
-
-    let request = auth
-        .configure_request(
-            Request::builder()
-                .method("POST")
-                .uri(&url)
-                .header("content-type", "application/json")
-                .header("user-agent", super::super::user_agent()),
-        )
-        .body(json_body)?;
+    let builder = auth.configure_request(
+        Request::builder()
+            .method("POST")
+            .uri(&url)
+            .header("content-type", "application/json")
+            .header("user-agent", super::super::user_agent()),
+    );
 
     debug!(
         model = %model.id,
@@ -227,20 +223,16 @@ async fn post_responses(
         "sending Responses API request"
     );
 
-    let response = super::super::send_api_request(
+    super::super::post_sse(
         client,
-        request,
+        builder,
         body,
         &crate::cache_guard::OPENAI_RESPONSES,
+        event_tx,
+        stream_timeout,
+        parse_sse,
     )
-    .await?;
-    let status = response.status().as_u16();
-
-    if status == 200 {
-        super::super::sse_captured!(response, event_tx, stream_timeout, parse_sse)
-    } else {
-        Err(AgentError::from_response(response).await)
-    }
+    .await
 }
 
 pub(crate) async fn parse_sse(

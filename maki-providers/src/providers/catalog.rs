@@ -15,7 +15,6 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use flume::Sender;
-use isahc::config::{Configurable, VersionNegotiation};
 use isahc::{AsyncReadResponseExt, HttpClient, Request};
 use maki_config::providers::{ProvidersConfig, builtin_provider, configured_base_url};
 use serde_json::Value;
@@ -693,20 +692,9 @@ fn parse_model(model: &schema::CatalogModel) -> CatalogMeta {
     }
 }
 
-fn catalog_client() -> Result<HttpClient, AgentError> {
-    isahc::HttpClient::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .low_speed_timeout(1, Duration::from_secs(30))
-        // curl carries http2 for OTLP.
-        .version_negotiation(VersionNegotiation::http11())
-        .build()
-        .map_err(|e| AgentError::Config {
-            message: format!("catalog http client: {e}"),
-        })
-}
-
 fn fetch_catalog_blocking(state_dir: &StateDir) -> Result<CatalogData, AgentError> {
-    let index = smol::block_on(fetch_remote_catalog_async(&catalog_client()?))?;
+    let client = http_client(Timeouts::default())?;
+    let index = smol::block_on(fetch_remote_catalog_async(&client))?;
     smol::block_on(save_cached_catalog_async(&index));
     Ok(CatalogData::from_index(index, state_dir))
 }
@@ -738,16 +726,12 @@ fn init_catalog_blocking() -> CatalogData {
 /// lands once.
 pub(crate) struct CatalogTransport {
     chat_compat: OpenAiCompatProvider,
-    client: HttpClient,
-    stream_timeout: Duration,
 }
 
 impl CatalogTransport {
     pub(crate) fn new(timeouts: Timeouts) -> Result<Self, AgentError> {
         Ok(Self {
             chat_compat: OpenAiCompatProvider::new(&CATALOG_PROVIDER_CONFIG, timeouts)?,
-            client: http_client(timeouts)?,
-            stream_timeout: timeouts.stream,
         })
     }
 
@@ -795,35 +779,25 @@ impl CatalogTransport {
                     auth.base_url.as_deref().unwrap_or(""),
                     MESSAGES_PATH
                 );
-                let json_body = serde_json::to_vec(&body)?;
-                let request = auth
-                    .configure_request(
-                        Request::builder()
-                            .method("POST")
-                            .uri(url)
-                            .header("user-agent", user_agent())
-                            .header("content-type", "application/json")
-                            .header("anthropic-version", ANTHROPIC_VERSION),
-                    )
-                    .body(json_body)?;
+                let builder = auth.configure_request(
+                    Request::builder()
+                        .method("POST")
+                        .uri(url)
+                        .header("user-agent", user_agent())
+                        .header("content-type", "application/json")
+                        .header("anthropic-version", ANTHROPIC_VERSION),
+                );
                 debug!(model = %model.id, "sending Anthropic-format request via catalog");
-                let response = super::send_api_request(
-                    &self.client,
-                    request,
+                super::post_sse(
+                    self.chat_compat.client(),
+                    builder,
                     &body,
                     &crate::cache_guard::ANTHROPIC,
+                    event_tx,
+                    self.chat_compat.stream_timeout(),
+                    crate::providers::anthropic::parse_sse,
                 )
-                .await?;
-                if response.status().as_u16() == 200 {
-                    crate::providers::sse_captured!(
-                        response,
-                        event_tx,
-                        self.stream_timeout,
-                        crate::providers::anthropic::parse_sse
-                    )
-                } else {
-                    Err(AgentError::from_response(response).await)
-                }
+                .await
             }
         }
     }

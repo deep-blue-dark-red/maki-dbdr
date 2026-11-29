@@ -15,8 +15,8 @@ use crate::types::ThinkingFallback;
 use crate::{AgentError, Message, ProviderEvent, RequestOptions, StreamResponse};
 
 use super::openai::responses;
-use super::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider, impl_stream_body};
-use super::{KeyHeader, KeyPool, KeyRotation, ResolvedAuth, key_rotation, sort_models};
+use super::openai_compat::{CompatClient, OpenAiCompatConfig, OpenAiCompatProvider};
+use super::{KeyPool, KeyRotation, ResolvedAuth, sort_models};
 
 pub(crate) struct LocalEndpointConfig {
     pub slug: &'static str,
@@ -39,10 +39,7 @@ fn resolve_protocol_for_local(slug: &str) -> Option<Protocol> {
 }
 
 pub(crate) struct LocalEndpoint {
-    compat: OpenAiCompatProvider,
-    auth: Arc<Mutex<ResolvedAuth>>,
-    key_pool: Option<KeyPool>,
-    system_prefix: Option<String>,
+    client: CompatClient,
     thinking_fallback: ThinkingFallback,
     discovery_mode: DiscoveryMode,
     protocol: Option<Protocol>,
@@ -73,10 +70,7 @@ impl LocalEndpoint {
         timeouts: super::Timeouts,
     ) -> Result<Self, AgentError> {
         Ok(Self {
-            compat: OpenAiCompatProvider::new(&cfg.compat, timeouts)?,
-            auth,
-            key_pool: None,
-            system_prefix: None,
+            client: CompatClient::with_auth(&cfg.compat, auth, timeouts)?,
             thinking_fallback: cfg.thinking_fallback,
             discovery_mode: cfg.discovery_mode,
             protocol: resolve_protocol_for_local(cfg.slug),
@@ -84,7 +78,7 @@ impl LocalEndpoint {
     }
 
     pub(crate) fn with_system_prefix(mut self, prefix: Option<String>) -> Self {
-        self.system_prefix = prefix;
+        self.client = self.client.with_system_prefix(prefix);
         self
     }
 
@@ -111,21 +105,20 @@ impl LocalEndpoint {
             Some(key) => vec![("authorization".into(), format!("Bearer {key}"))],
             None => Vec::new(),
         };
-        let compat_config = &cfg.compat;
         let auth = ResolvedAuth::new(cfg.slug, headers)?.with_base_url(Some(base_url));
         Ok(Self {
-            compat: OpenAiCompatProvider::new(compat_config, timeouts)?,
-            auth: Arc::new(Mutex::new(auth)),
-            key_pool,
-            system_prefix: None,
+            client: CompatClient::from_parts(
+                &cfg.compat,
+                Arc::new(Mutex::new(auth)),
+                key_pool,
+                timeouts,
+            )?,
             thinking_fallback: cfg.thinking_fallback,
             discovery_mode: cfg.discovery_mode,
             protocol,
         })
     }
 }
-
-impl_stream_body!(LocalEndpoint);
 
 impl Provider for LocalEndpoint {
     fn stream_message<'a>(
@@ -140,29 +133,30 @@ impl Provider for LocalEndpoint {
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async move {
             if matches!(self.protocol, Some(Protocol::OpenaiResponses)) {
-                let auth = self.auth.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let auth = self.client.auth_snapshot();
                 let mut buf = String::new();
-                let system = super::with_prefix(&self.system_prefix, system, &mut buf);
+                let system = super::with_prefix(self.client.system_prefix(), system, &mut buf);
                 let mut body = responses::build_body(model, messages, system, tools);
                 body["return_progress"] = serde_json::Value::Bool(true);
                 // TODO: wire thinking budget into responses API when llama.cpp supports it
+                let compat = self.client.compat();
                 return responses::do_stream(
-                    self.compat.client(),
+                    compat.client(),
                     model,
                     &body,
                     event_tx,
                     &auth,
-                    self.compat.stream_timeout(),
+                    compat.stream_timeout(),
                 )
                 .await;
             }
 
-            let (auth, mut body) = self.stream_body(&self.auth, model, messages, system, tools);
+            let (auth, mut body) = self.client.stream_body(model, messages, system, tools);
 
             opts.thinking
                 .apply_thinking(&mut body, model, self.thinking_fallback);
 
-            self.compat
+            self.client
                 .do_stream(model, &[], &body, event_tx, &auth)
                 .await
         })
@@ -170,9 +164,9 @@ impl Provider for LocalEndpoint {
 
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<crate::model::ModelInfo>, AgentError>> {
         Box::pin(async move {
-            let auth = self.auth.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let auth = self.client.auth_snapshot();
             match self.discovery_mode {
-                DiscoveryMode::None => self.compat.do_list_models(&auth).await,
+                DiscoveryMode::None => self.client.compat().do_list_models(&auth).await,
                 DiscoveryMode::LlamaCpp => self.discover_llamacpp_models(&auth).await,
                 DiscoveryMode::Ollama => self.discover_ollama_models(&auth).await,
             }
@@ -180,7 +174,7 @@ impl Provider for LocalEndpoint {
     }
 
     fn keys(&self) -> Option<KeyRotation<'_>> {
-        key_rotation(&self.key_pool, &self.auth, KeyHeader::Bearer)
+        self.client.keys()
     }
 }
 
@@ -244,23 +238,17 @@ impl LocalEndpoint {
         &self,
         auth: &ResolvedAuth,
     ) -> Result<Vec<crate::model::ModelInfo>, AgentError> {
-        let base = auth
-            .base_url
-            .as_deref()
-            .unwrap_or(self.compat.config().base_url);
+        let compat = self.client.compat();
+        let base = auth.base_url.as_deref().unwrap_or(compat.config().base_url);
         let root = base.strip_suffix("/v1").unwrap_or(base);
 
         let props: serde_json::Value = serde_json::from_str(
-            &self
-                .compat
+            &compat
                 .get_text(auth, &format!("{root}/props?autoload=false"))
                 .await?,
         )?;
 
-        let models_text = self
-            .compat
-            .get_text(auth, &format!("{root}/v1/models"))
-            .await?;
+        let models_text = compat.get_text(auth, &format!("{root}/v1/models")).await?;
         let body: LlamaCppModelsResponse = serde_json::from_str(&models_text)?;
 
         let mode = if props["role"].as_str() == Some("router") {
@@ -400,19 +388,13 @@ impl LocalEndpoint {
         &self,
         auth: &ResolvedAuth,
     ) -> Result<Vec<crate::model::ModelInfo>, AgentError> {
-        let base = auth
-            .base_url
-            .as_deref()
-            .unwrap_or(self.compat.config().base_url);
+        let compat = self.client.compat();
+        let base = auth.base_url.as_deref().unwrap_or(compat.config().base_url);
         let root = base.strip_suffix("/v1").unwrap_or(base);
 
-        let models_text = self
-            .compat
-            .get_text(auth, &format!("{root}/v1/models"))
-            .await?;
+        let models_text = compat.get_text(auth, &format!("{root}/v1/models")).await?;
         let body: OllamaModelsResponse = serde_json::from_str(&models_text)?;
 
-        let compat = &self.compat;
         let futures: Vec<_> = body
             .data
             .iter()
@@ -598,7 +580,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let auth = ep.auth.lock().unwrap();
+        let auth = ep.client.auth_snapshot();
         assert_eq!(auth.base_url.as_deref(), Some("http://x:1234/v1"));
         assert!(auth.headers.is_empty());
     }
@@ -608,7 +590,7 @@ mod tests {
         let pool = KeyPool::from_keys(vec!["test-key".into()]);
         let ep =
             LocalEndpoint::build(&OLLAMA, Timeouts::default(), Some(pool), None, None).unwrap();
-        let auth = ep.auth.lock().unwrap();
+        let auth = ep.client.auth_snapshot();
         assert_eq!(auth.base_url.as_deref(), Some("https://ollama.com/v1"));
         assert_eq!(auth.headers.len(), 1);
         assert_eq!(auth.headers[0].1, "Bearer test-key");
@@ -625,7 +607,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let auth = ep.auth.lock().unwrap();
+        let auth = ep.client.auth_snapshot();
         assert_eq!(auth.base_url.as_deref(), Some("http://local:1234/v1"));
         assert_eq!(auth.headers.len(), 1);
         assert_eq!(auth.headers[0].1, "Bearer test-key");
@@ -651,7 +633,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let auth = ep.auth.lock().unwrap();
+        let auth = ep.client.auth_snapshot();
         assert_eq!(auth.base_url.as_deref(), Some("http://x:1234/v1"));
         assert!(auth.headers.is_empty());
     }

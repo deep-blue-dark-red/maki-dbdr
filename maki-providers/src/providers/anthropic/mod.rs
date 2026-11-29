@@ -404,7 +404,6 @@ impl Anthropic {
         fast: bool,
         long_context: bool,
     ) -> Result<StreamResponse, AgentError> {
-        let json_body = serde_json::to_vec(body)?;
         let mut builder = self
             .build_request("POST", MESSAGES_PATH)
             .header("content-type", "application/json");
@@ -418,17 +417,16 @@ impl Anthropic {
         if !betas.is_empty() {
             builder = builder.header("anthropic-beta", betas.join(","));
         }
-        let request = builder.body(json_body)?;
-        let response =
-            super::send_api_request(&self.client, request, body, &crate::cache_guard::ANTHROPIC)
-                .await?;
-        let status = response.status().as_u16();
-
-        if status == 200 {
-            super::sse_captured!(response, event_tx, self.stream_timeout, parse_sse)
-        } else {
-            Err(AgentError::from_response(response).await)
-        }
+        super::post_sse(
+            &self.client,
+            builder,
+            body,
+            &crate::cache_guard::ANTHROPIC,
+            event_tx,
+            self.stream_timeout,
+            parse_sse,
+        )
+        .await
     }
 
     async fn do_list_models(&self) -> Result<Vec<crate::model::ModelInfo>, AgentError> {

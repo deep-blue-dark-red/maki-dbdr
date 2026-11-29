@@ -15,10 +15,8 @@ use crate::spec::{
 };
 use crate::{AgentError, Message, ProviderEvent, RequestOptions, StreamResponse, dialect};
 
-use super::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider, impl_stream_body};
-use super::{
-    KeyHeader, KeyPool, KeyRotation, ResolvedAuth, Timeouts, deepseek, key_rotation, sort_models,
-};
+use super::openai_compat::{CompatClient, OpenAiCompatConfig};
+use super::{KeyRotation, ResolvedAuth, Timeouts, deepseek, sort_models};
 
 /// TensorX namespaces resold models by vendor, so DeepSeek ids arrive as
 /// `deepseek/deepseek-flash`.
@@ -99,46 +97,25 @@ struct TensorXModelInfo {
     has_reasoning_effort: bool,
 }
 
-pub struct TensorX {
-    compat: OpenAiCompatProvider,
-    auth: Arc<Mutex<ResolvedAuth>>,
-    key_pool: Option<KeyPool>,
-    system_prefix: Option<String>,
-}
+pub struct TensorX(CompatClient);
 
 impl TensorX {
-    pub fn new(timeouts: super::Timeouts) -> Result<Self, AgentError> {
-        let pool = KeyPool::resolve(CONFIG.slug, CONFIG.api_key_env)?;
-        Ok(Self {
-            compat: OpenAiCompatProvider::new(&CONFIG, timeouts)?,
-            auth: Arc::new(Mutex::new(ResolvedAuth::bearer(
-                CONFIG.slug,
-                pool.current(),
-            )?)),
-            key_pool: Some(pool),
-            system_prefix: None,
-        })
+    pub fn new(timeouts: Timeouts) -> Result<Self, AgentError> {
+        Ok(Self(CompatClient::new(&CONFIG, timeouts)?))
     }
 
     pub(crate) fn with_auth(
         auth: Arc<Mutex<ResolvedAuth>>,
-        timeouts: super::Timeouts,
+        timeouts: Timeouts,
     ) -> Result<Self, AgentError> {
-        Ok(Self {
-            compat: OpenAiCompatProvider::new(&CONFIG, timeouts)?,
-            auth,
-            key_pool: None,
-            system_prefix: None,
-        })
+        Ok(Self(CompatClient::with_auth(&CONFIG, auth, timeouts)?))
     }
 
     pub(crate) fn with_system_prefix(mut self, prefix: Option<String>) -> Self {
-        self.system_prefix = prefix;
+        self.0 = self.0.with_system_prefix(prefix);
         self
     }
 }
-
-impl_stream_body!(TensorX);
 
 impl Provider for TensorX {
     fn stream_message<'a>(
@@ -152,7 +129,7 @@ impl Provider for TensorX {
         _session_id: Option<&'a SessionRef>,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async move {
-            let (auth, mut body) = self.stream_body(&self.auth, model, messages, system, tools);
+            let (auth, mut body) = self.0.stream_body(model, messages, system, tools);
 
             let (has_thinking, has_reasoning_effort) =
                 crate::model_registry::provider_info::<TensorXModelInfo>("tensorx", &model.id)
@@ -180,17 +157,14 @@ impl Provider for TensorX {
                 body["chat_template_kwargs"] = json!({"thinking": true});
             }
 
-            self.compat
-                .do_stream(model, &[], &body, event_tx, &auth)
-                .await
+            self.0.do_stream(model, &[], &body, event_tx, &auth).await
         })
     }
 
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
         Box::pin(async move {
-            let auth = self.auth.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let url = format!("{}/model/info", CONFIG.base_url);
-            let text = self.compat.get_text(&auth, &url).await?;
+            let text = self.0.get_text(&url).await?;
             let body: Value = serde_json::from_str(&text)?;
 
             let mut models: Vec<ModelInfo> = body["data"]
@@ -203,7 +177,7 @@ impl Provider for TensorX {
     }
 
     fn keys(&self) -> Option<KeyRotation<'_>> {
-        key_rotation(&self.key_pool, &self.auth, KeyHeader::Bearer)
+        self.0.keys()
     }
 }
 

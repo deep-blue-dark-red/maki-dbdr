@@ -20,10 +20,8 @@ use crate::{
     Upstream, dialect,
 };
 
-use super::openai_compat::{
-    MODELS_PATH, OpenAiCompatConfig, OpenAiCompatProvider, impl_stream_body,
-};
-use super::{KeyHeader, KeyPool, KeyRotation, ResolvedAuth, Timeouts, key_rotation};
+use super::openai_compat::{CompatClient, MODELS_PATH, OpenAiCompatConfig};
+use super::{KeyRotation, ResolvedAuth, Timeouts};
 
 const REFERER: &str = "https://maki.sh";
 const APP_TITLE: &str = "maki";
@@ -110,10 +108,7 @@ struct OpenRouterModelInfo {
 }
 
 pub struct OpenRouter {
-    compat: OpenAiCompatProvider,
-    auth: Arc<Mutex<ResolvedAuth>>,
-    key_pool: Option<KeyPool>,
-    system_prefix: Option<String>,
+    client: CompatClient,
     /// `providers.toml` upstream routing, resolved once at construction.
     routing: Option<Value>,
 }
@@ -261,35 +256,25 @@ fn routing_body(configured: Option<&Value>, pin: Option<&str>) -> Option<Value> 
 }
 
 impl OpenRouter {
-    pub fn new(timeouts: super::Timeouts) -> Result<Self, AgentError> {
-        let pool = KeyPool::resolve(CONFIG.slug, CONFIG.api_key_env)?;
+    pub fn new(timeouts: Timeouts) -> Result<Self, AgentError> {
         Ok(Self {
-            compat: OpenAiCompatProvider::new(&CONFIG, timeouts)?,
-            auth: Arc::new(Mutex::new(ResolvedAuth::bearer(
-                CONFIG.slug,
-                pool.current(),
-            )?)),
-            key_pool: Some(pool),
-            system_prefix: None,
+            client: CompatClient::new(&CONFIG, timeouts)?,
             routing: configured_routing(),
         })
     }
 
     pub(crate) fn with_auth(
         auth: Arc<Mutex<ResolvedAuth>>,
-        timeouts: super::Timeouts,
+        timeouts: Timeouts,
     ) -> Result<Self, AgentError> {
         Ok(Self {
-            compat: OpenAiCompatProvider::new(&CONFIG, timeouts)?,
-            auth,
-            key_pool: None,
-            system_prefix: None,
+            client: CompatClient::with_auth(&CONFIG, auth, timeouts)?,
             routing: configured_routing(),
         })
     }
 
     pub(crate) fn with_system_prefix(mut self, prefix: Option<String>) -> Self {
-        self.system_prefix = prefix;
+        self.client = self.client.with_system_prefix(prefix);
         self
     }
 }
@@ -388,8 +373,6 @@ fn parse_model(m: &Value) -> Option<ModelInfo> {
     })
 }
 
-impl_stream_body!(OpenRouter);
-
 impl Provider for OpenRouter {
     fn stream_message<'a>(
         &'a self,
@@ -402,7 +385,7 @@ impl Provider for OpenRouter {
         session_id: Option<&'a SessionRef>,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async move {
-            let (auth, mut body) = self.stream_body(&self.auth, model, messages, system, tools);
+            let (auth, mut body) = self.client.stream_body(model, messages, system, tools);
 
             body["cache_control"] = json!({"type": "ephemeral"});
 
@@ -432,7 +415,7 @@ impl Provider for OpenRouter {
 
             let extra_headers = [("HTTP-Referer", REFERER), ("X-OpenRouter-Title", APP_TITLE)];
             let response = self
-                .compat
+                .client
                 .do_stream(model, &extra_headers, &body, event_tx, &auth)
                 .await?;
 
@@ -446,15 +429,14 @@ impl Provider for OpenRouter {
 
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
         Box::pin(async move {
-            let auth = self.auth.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            self.compat
-                .fetch_and_parse_models(&auth, MODELS_PATH, parse_model)
+            self.client
+                .fetch_and_parse_models(MODELS_PATH, parse_model)
                 .await
         })
     }
 
     fn keys(&self) -> Option<KeyRotation<'_>> {
-        key_rotation(&self.key_pool, &self.auth, KeyHeader::Bearer)
+        self.client.keys()
     }
 }
 

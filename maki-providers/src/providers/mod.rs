@@ -1,13 +1,15 @@
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 
+use flume::Sender;
 use futures_lite::StreamExt;
-use futures_lite::io::{AsyncBufRead, AsyncRead};
-use isahc::config::{Configurable, VersionNegotiation};
+use futures_lite::io::{AsyncBufRead, AsyncRead, BufReader};
+use isahc::config::{Configurable, RedirectPolicy, VersionNegotiation};
 use isahc::http::HeaderMap;
 use isahc::http::request::Builder;
 use isahc::{AsyncBody, HttpClient, Request, Response, ResponseExt};
@@ -16,15 +18,15 @@ use serde_json::Value;
 use tracing::{Instrument, debug, warn};
 
 use maki_storage::StateDir;
-use maki_storage::auth::{OAuthTokens, load_tokens, lock_tokens, save_tokens};
+use maki_storage::auth::{OAuthTokens, delete_tokens, load_tokens, lock_tokens, save_tokens};
 use maki_storage::session_span::current_session;
 use maki_storage::sessions::wire_logs_dir;
 
-use crate::AgentError;
 use crate::cache_guard::{self, CacheProfile};
 use crate::model::ModelInfo;
 use crate::retry::RetryPolicy;
 use crate::wire_log;
+use crate::{AgentError, ProviderEvent, StreamResponse};
 
 pub(crate) mod anthropic;
 pub(crate) mod aperture;
@@ -200,7 +202,12 @@ impl ResolvedAuth {
         self.headers
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(AUTHORIZATION_HEADER))
-            .and_then(|(_, value)| value.strip_prefix(BEARER_PREFIX))
+            .and_then(|(_, value)| {
+                let prefix = value.get(..BEARER_PREFIX.len())?;
+                prefix
+                    .eq_ignore_ascii_case(BEARER_PREFIX)
+                    .then(|| &value[BEARER_PREFIX.len()..])
+            })
     }
 
     pub fn bearer(slug: &str, api_key: &str) -> Result<Self, AgentError> {
@@ -471,8 +478,8 @@ pub(crate) async fn next_sse_event_spaced<R: AsyncBufRead + Unpin>(
     framing_line(lines, deadline, stream_timeout, SseFraming::StripSpace).await
 }
 
-pub(crate) fn http_client(timeouts: Timeouts) -> Result<isahc::HttpClient, AgentError> {
-    isahc::HttpClient::builder()
+pub(crate) fn http_client(timeouts: Timeouts) -> Result<HttpClient, AgentError> {
+    HttpClient::builder()
         .connect_timeout(timeouts.connect)
         .low_speed_timeout(LOW_SPEED_BYTES_PER_SEC, timeouts.low_speed)
         // The workspace enables curl's http2 feature for OTLP over gRPC, which
@@ -483,6 +490,145 @@ pub(crate) fn http_client(timeouts: Timeouts) -> Result<isahc::HttpClient, Agent
         .map_err(|e| AgentError::Config {
             message: format!("http client: {e}"),
         })
+}
+
+/// Short-lived HTTP/1.1 client for OAuth token exchanges, catalog fetches, and
+/// metadata lookups. Pins HTTP/1.1 because workspace curl enables HTTP/2 for
+/// OTLP.
+pub(crate) fn http_client_short(
+    connect_timeout: Duration,
+    timeout: Duration,
+    redirect_policy: Option<RedirectPolicy>,
+) -> Result<HttpClient, AgentError> {
+    let mut builder = HttpClient::builder()
+        .connect_timeout(connect_timeout)
+        .timeout(timeout)
+        .version_negotiation(VersionNegotiation::http11());
+    if let Some(policy) = redirect_policy {
+        builder = builder.redirect_policy(policy);
+    }
+    builder.build().map_err(|e| AgentError::Config {
+        message: format!("http client: {e}"),
+    })
+}
+
+pub(crate) struct OAuthSpec {
+    pub provider: &'static str,
+    pub display_name: &'static str,
+    pub is_oauth: fn(&StateDir) -> bool,
+    pub resolve: fn(&StateDir) -> Result<ResolvedAuth, AgentError>,
+    pub refresh_tokens: fn(&OAuthTokens) -> Result<OAuthTokens, AgentError>,
+    pub build_oauth_resolved: fn(&OAuthTokens) -> Result<ResolvedAuth, AgentError>,
+    pub on_rejected: Option<fn()>,
+}
+
+/// Shared OAuth auth/refresh/401-retry state for providers that support both
+/// API keys and persisted OAuth tokens (OpenAI, xAI).
+pub(crate) struct OAuthAuth {
+    spec: &'static OAuthSpec,
+    auth: Arc<Mutex<ResolvedAuth>>,
+    storage: Option<StateDir>,
+}
+
+impl OAuthAuth {
+    pub(crate) fn new(spec: &'static OAuthSpec) -> Result<Self, AgentError> {
+        let storage = StateDir::resolve()?;
+        let resolved = (spec.resolve)(&storage)?;
+        Ok(Self {
+            spec,
+            auth: Arc::new(Mutex::new(resolved)),
+            storage: Some(storage),
+        })
+    }
+
+    pub(crate) fn external(spec: &'static OAuthSpec, auth: Arc<Mutex<ResolvedAuth>>) -> Self {
+        Self {
+            spec,
+            auth,
+            storage: None,
+        }
+    }
+
+    pub(crate) fn current(&self) -> ResolvedAuth {
+        self.auth.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub(crate) fn storage(&self) -> Option<&StateDir> {
+        self.storage.as_ref()
+    }
+
+    pub(crate) fn is_oauth(&self) -> bool {
+        self.storage.as_ref().is_some_and(self.spec.is_oauth)
+    }
+
+    pub(crate) async fn refresh(&self) -> Result<(), AgentError> {
+        let storage = self.storage.clone().ok_or_else(|| AgentError::Config {
+            message: "OAuth refresh not available for externally-managed auth".into(),
+        })?;
+        let rejected = self
+            .auth
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .access_token()
+            .map(str::to_owned);
+        let spec = self.spec;
+        let resolved = smol::unblock(move || {
+            match refreshed_tokens(
+                &storage,
+                spec.provider,
+                rejected.as_deref(),
+                spec.refresh_tokens,
+            ) {
+                Ok(fresh) => (spec.build_oauth_resolved)(&fresh),
+                Err(e) if e.is_credential_rejection() => {
+                    warn!(
+                        error = %e,
+                        provider = spec.display_name,
+                        "OAuth refresh rejected, clearing stale tokens"
+                    );
+                    let _ = delete_tokens(&storage, spec.provider);
+                    if let Some(on_rejected) = spec.on_rejected {
+                        on_rejected();
+                    }
+                    Err(e)
+                }
+                Err(e) => Err(e),
+            }
+        })
+        .await?;
+        *self.auth.lock().unwrap_or_else(|e| e.into_inner()) = resolved;
+        debug!(provider = self.spec.display_name, "refreshed OAuth token");
+        Ok(())
+    }
+
+    pub(crate) async fn reload(&self) -> Result<(), AgentError> {
+        let Some(storage) = self.storage.clone() else {
+            return Ok(());
+        };
+        let resolve = self.spec.resolve;
+        let resolved = smol::unblock(move || resolve(&storage)).await?;
+        *self.auth.lock().unwrap_or_else(|e| e.into_inner()) = resolved;
+        debug!(
+            provider = self.spec.display_name,
+            "reloaded auth from storage"
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn with_retry<T, F, Fut>(&self, f: F) -> Result<T, AgentError>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<T, AgentError>>,
+    {
+        let result = f().await;
+        if self.is_oauth()
+            && matches!(&result, Err(e) if e.is_auth_error())
+            && self.refresh().await.is_ok()
+        {
+            return f().await;
+        }
+        result
+    }
 }
 
 /// Path of the calling session's `.mlog` file, keyed by the stable session id
@@ -645,23 +791,23 @@ pub(crate) fn log_api_response(
 }
 
 /// Response-body tee: forwards every byte to the parser and, when wire logging
-/// is on, into a capture buffer. Off, the read path costs one `Option` check
-/// per chunk.
+/// is on, into a shared capture buffer. Off, the read path costs one `Option`
+/// check per chunk.
 pub(crate) struct TeeBody<R> {
     inner: R,
-    capture: Option<Vec<u8>>,
+    capture: Option<Arc<Mutex<Vec<u8>>>>,
 }
 
 impl<R> TeeBody<R> {
-    pub(crate) fn new(inner: R) -> Self {
-        Self {
-            capture: wire_log_enabled().then(Vec::new),
-            inner,
-        }
-    }
-
-    pub(crate) fn into_capture(self) -> Option<Vec<u8>> {
-        self.capture
+    fn new_shared(inner: R) -> (Self, Option<Arc<Mutex<Vec<u8>>>>) {
+        let capture = wire_log_enabled().then(|| Arc::new(Mutex::new(Vec::new())));
+        (
+            Self {
+                inner,
+                capture: capture.clone(),
+            },
+            capture,
+        )
     }
 }
 
@@ -674,32 +820,45 @@ impl<R: AsyncRead + Unpin> AsyncRead for TeeBody<R> {
         let this = &mut *self;
         let n = std::task::ready!(Pin::new(&mut this.inner).poll_read(cx, buf))?;
         if n > 0
-            && let Some(capture) = &mut this.capture
+            && let Some(capture) = &this.capture
+            && let Ok(mut guard) = capture.lock()
         {
-            capture.extend_from_slice(&buf[..n]);
+            guard.extend_from_slice(&buf[..n]);
         }
         Poll::Ready(Ok(n))
     }
 }
 
-/// Tee a streamed response through [`TeeBody`], parse it, and log the raw bytes
-/// once the stream ends either way. `parse` is the provider's SSE parser.
-macro_rules! sse_captured {
-    ($response:expr, $event_tx:expr, $timeout:expr, $parse:expr) => {{
-        let status = $response.status().as_u16();
-        let head = crate::providers::response_head(&$response);
-        let mut tee = crate::providers::TeeBody::new($response.into_body());
-        let result = $parse(
-            futures_lite::io::BufReader::new(&mut tee),
-            $event_tx,
-            $timeout,
-        )
-        .await;
-        crate::providers::log_api_response(status, head, tee.into_capture().as_deref());
-        result
-    }};
+/// Serialize `body`, send `builder` through [`send_api_request`], and on HTTP
+/// 200 stream the response through [`TeeBody`] into `parse` while logging the
+/// raw bytes when wire logging is enabled.
+pub(crate) async fn post_sse<'a, F, Fut>(
+    client: &HttpClient,
+    builder: Builder,
+    body: &Value,
+    profile: &CacheProfile,
+    event_tx: &'a Sender<ProviderEvent>,
+    stream_timeout: Duration,
+    parse: F,
+) -> Result<StreamResponse, AgentError>
+where
+    F: FnOnce(BufReader<TeeBody<AsyncBody>>, &'a Sender<ProviderEvent>, Duration) -> Fut,
+    Fut: Future<Output = Result<StreamResponse, AgentError>>,
+{
+    let json_body = serde_json::to_vec(body)?;
+    let request = builder.body(json_body)?;
+    let response = send_api_request(client, request, body, profile).await?;
+    let status = response.status().as_u16();
+    if status != 200 {
+        return Err(AgentError::from_response(response).await);
+    }
+    let head = response_head(&response);
+    let (tee, capture) = TeeBody::new_shared(response.into_body());
+    let result = parse(BufReader::new(tee), event_tx, stream_timeout).await;
+    let bytes = capture.and_then(|c| c.lock().ok().map(|mut g| std::mem::take(&mut *g)));
+    log_api_response(status, head, bytes.as_deref());
+    result
 }
-pub(crate) use sse_captured;
 
 /// The `YYYYMMDD-<title>.mlog` symlink path for a session title, dated to the
 /// session's creation (`created_at`, Unix epoch seconds) so the link is stable

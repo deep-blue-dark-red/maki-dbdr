@@ -7,7 +7,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64::Engine;
 use flume::Sender;
 use hmac::{Hmac, Mac};
-use isahc::config::{Configurable, VersionNegotiation};
 use isahc::{HttpClient, ReadResponseExt, Request};
 use maki_storage::id::SessionRef;
 use serde_json::{Value, json};
@@ -169,15 +168,11 @@ fn fetch_container_credentials(
         Err(_) => env::var("AWS_CONTAINER_AUTHORIZATION_TOKEN").ok(),
     };
 
-    let client = HttpClient::builder()
-        .connect_timeout(CONTAINER_METADATA_TIMEOUT)
-        .timeout(CONTAINER_METADATA_TIMEOUT)
-        // curl carries http2 for OTLP.
-        .version_negotiation(VersionNegotiation::http11())
-        .build()
-        .map_err(|e| AgentError::Config {
-            message: format!("container creds http client: {e}"),
-        })?;
+    let client = crate::providers::http_client_short(
+        CONTAINER_METADATA_TIMEOUT,
+        CONTAINER_METADATA_TIMEOUT,
+        None,
+    )?;
 
     let mut builder = Request::builder().method("GET").uri(url);
     if let Some(token) = &auth_header {
