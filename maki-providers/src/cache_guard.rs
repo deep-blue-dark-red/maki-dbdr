@@ -1,7 +1,7 @@
 //! Outbound prompt-cache drift detector.
 //!
-//! Compares each request's cache-relevant envelope (URI, credential fingerprint,
-//! protocol-specific headers and JSON fields) and normalized message prefix
+//! Compares each request's cache-relevant envelope (URI, protocol-specific
+//! headers and JSON fields) and normalized message prefix
 //! against the previous turn in the same session, right before bytes leave the
 //! HTTP client in [`crate::providers::send_api_request`].
 //!
@@ -15,8 +15,6 @@ use std::sync::{LazyLock, Mutex};
 
 use isahc::http::HeaderMap;
 use serde_json::Value;
-
-use crate::wire_log::SECRET_HEADERS;
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -102,7 +100,6 @@ pub const OPENAI_CHAT: CacheProfile = CacheProfile {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DriftReason {
     EndpointChanged,
-    CredentialChanged,
     HeaderChanged(&'static str),
     FieldChanged(&'static str),
     HistoryShrank { prev: usize, cur: usize },
@@ -114,7 +111,6 @@ impl fmt::Display for DriftReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EndpointChanged => f.write_str("endpoint changed"),
-            Self::CredentialChanged => f.write_str("api key rotated"),
             Self::HeaderChanged(h) => write!(f, "header `{h}` changed"),
             Self::FieldChanged(field) => write!(f, "`{field}` changed"),
             Self::HistoryShrank { prev, cur } => {
@@ -270,7 +266,6 @@ pub(crate) fn inspect(
 
 struct Fingerprint {
     uri: String,
-    credential_hash: u64,
     header_hashes: Vec<(&'static str, u64)>,
     field_hashes: Vec<(&'static str, u64)>,
     msg_hashes: Vec<u64>,
@@ -278,7 +273,6 @@ struct Fingerprint {
 
 impl Fingerprint {
     fn compute(uri: &str, headers: &HeaderMap, body: &Value, profile: &CacheProfile) -> Self {
-        let credential_hash = hash_secret_headers(headers);
         let header_hashes = profile
             .cache_key_headers
             .iter()
@@ -303,7 +297,6 @@ impl Fingerprint {
             .unwrap_or_default();
         Self {
             uri: uri.to_owned(),
-            credential_hash,
             header_hashes,
             field_hashes,
             msg_hashes,
@@ -314,9 +307,6 @@ impl Fingerprint {
         let mut reasons = Vec::new();
         if self.uri != cur.uri {
             reasons.push(DriftReason::EndpointChanged);
-        }
-        if self.credential_hash != cur.credential_hash {
-            reasons.push(DriftReason::CredentialChanged);
         }
         for (&(name, prev_h), &(_, cur_h)) in self.header_hashes.iter().zip(&cur.header_hashes) {
             if prev_h != cur_h {
@@ -417,30 +407,6 @@ fn hash_header(headers: &HeaderMap, name: &str) -> u64 {
     h
 }
 
-fn hash_secret_headers(headers: &HeaderMap) -> u64 {
-    let mut pairs: Vec<(String, &[u8])> = headers
-        .iter()
-        .filter(|(name, _)| {
-            SECRET_HEADERS
-                .iter()
-                .any(|s| name.as_str().eq_ignore_ascii_case(s))
-        })
-        .map(|(name, value)| (name.as_str().to_ascii_lowercase(), value.as_bytes()))
-        .collect();
-    if pairs.is_empty() {
-        return 0;
-    }
-    pairs.sort_unstable();
-    let mut h = FNV_OFFSET;
-    for (name, value) in pairs {
-        fnv_write(&mut h, name.as_bytes());
-        fnv_write(&mut h, b"=");
-        fnv_write(&mut h, value);
-        fnv_write(&mut h, b"\n");
-    }
-    h
-}
-
 fn contains_cache_control(value: &Value) -> bool {
     match value {
         Value::Object(map) => {
@@ -478,6 +444,10 @@ mod tests {
     const ANTHROPIC_URI: &str = "https://api.anthropic.com/v1/messages";
     const API_KEY_A: &str = "key-alpha";
     const API_KEY_B: &str = "key-beta";
+    const SIGV4_AT_TURN: &str =
+        "AWS4-HMAC-SHA256 Credential=AKID/20261130/us-east-1/bedrock/aws4_request, Signature=aaaa";
+    const SIGV4_AT_PING: &str =
+        "AWS4-HMAC-SHA256 Credential=AKID/20261130/us-east-1/bedrock/aws4_request, Signature=bbbb";
 
     fn headers_with(pairs: &[(&str, &str)]) -> HeaderMap {
         let mut map = HeaderMap::new();
@@ -637,7 +607,6 @@ mod tests {
     }
 
     #[test_case("prefix_mutation", DriftReason::PrefixMutated { index: 0 } ; "prefix_mutated")]
-    #[test_case("key_rotation", DriftReason::CredentialChanged ; "credential_rotated")]
     #[test_case("beta_header", DriftReason::HeaderChanged("anthropic-beta") ; "header_changed")]
     fn detects_specific_drift_causes(case: &str, expected: DriftReason) {
         let sid = format!("test_drift_cause_{case}");
@@ -657,10 +626,6 @@ mod tests {
                     json!({"role": "assistant", "content": [{"type": "text", "text": "b"}]}),
                 ]),
             ),
-            "key_rotation" => (
-                headers_with(&[("x-api-key", API_KEY_B), ("anthropic-beta", "v1")]),
-                t1.clone(),
-            ),
             "beta_header" => (
                 headers_with(&[("x-api-key", API_KEY_A), ("anthropic-beta", "v2")]),
                 t1.clone(),
@@ -672,6 +637,35 @@ mod tests {
             .expect("drift expected");
         assert_eq!(drift.reasons, vec![expected]);
         drop(_rec);
+        clear(&sid);
+    }
+
+    /// The server keys its cache on account and content, never on credential
+    /// bytes: SigV4 signs every request afresh and OAuth tokens refresh, so a
+    /// ping that only differs there must go out.
+    #[test_case("x-api-key", API_KEY_A, API_KEY_B ; "api_key_rotated")]
+    #[test_case("authorization", SIGV4_AT_TURN, SIGV4_AT_PING ; "sigv4_resigned")]
+    fn credential_changes_are_not_drift(header: &str, at_turn: &str, at_ping: &str) {
+        let sid = format!("test_credential_not_drift_{header}");
+        clear(&sid);
+        let turn = anthropic_body(vec![
+            json!({"role": "user", "content": [{"type": "text", "text": "a"}]}),
+        ]);
+        {
+            let _rec = record(&sid);
+            let h = headers_with(&[(header, at_turn)]);
+            assert_eq!(
+                inspect(&sid, ANTHROPIC_URI, &h, &turn, &ANTHROPIC),
+                Ok(None)
+            );
+        }
+        let _verify = verify_only(&sid);
+        let h = headers_with(&[(header, at_ping)]);
+        assert_eq!(
+            inspect(&sid, ANTHROPIC_URI, &h, &turn, &ANTHROPIC),
+            Ok(None)
+        );
+        drop(_verify);
         clear(&sid);
     }
 
