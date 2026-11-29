@@ -46,6 +46,8 @@ pub struct UserSettings {
     pub spinner_style: String,
     #[serde(default)]
     pub user_prompt_prefix: Option<String>,
+    #[serde(default)]
+    pub keep_cache_warm: bool,
 }
 
 fn default_true() -> bool {
@@ -85,6 +87,7 @@ impl Default for UserSettings {
             spinner_enabled: true,
             spinner_style: default_spinner_style(),
             user_prompt_prefix: None,
+            keep_cache_warm: false,
         }
     }
 }
@@ -178,6 +181,7 @@ pub enum SettingsPickerAction {
     Closed,
     ToggleGlobalSessions(bool),
     ToggleSpinnerEnabled(bool),
+    ToggleKeepCacheWarm(bool),
 }
 
 #[derive(Clone)]
@@ -223,6 +227,9 @@ impl SettingsPicker {
                 name: "spinner-enabled".to_string(),
             },
             SettingItem {
+                name: "keep-cache-warm".to_string(),
+            },
+            SettingItem {
                 name: format!(
                     "log-command: {}",
                     settings.log_command.as_deref().unwrap_or("less +G {}")
@@ -260,6 +267,7 @@ impl SettingsPicker {
             settings.show_token_stats,
             settings.global_sessions,
             settings.spinner_enabled,
+            settings.keep_cache_warm,
             false,
             false,
             false,
@@ -299,12 +307,13 @@ impl SettingsPicker {
                 3 => SettingsPickerAction::ToggleShowTokenStats(val),
                 4 => SettingsPickerAction::ToggleGlobalSessions(val),
                 5 => SettingsPickerAction::ToggleSpinnerEnabled(val),
-                6 => SettingsPickerAction::EditLogCommand,
+                6 => SettingsPickerAction::ToggleKeepCacheWarm(val),
                 7 => SettingsPickerAction::EditLogCommand,
                 8 => SettingsPickerAction::EditLogCommand,
                 9 => SettingsPickerAction::EditLogCommand,
-                10 => SettingsPickerAction::OpenUserConfig,
-                11 => SettingsPickerAction::OpenSystemConfig,
+                10 => SettingsPickerAction::EditLogCommand,
+                11 => SettingsPickerAction::OpenUserConfig,
+                12 => SettingsPickerAction::OpenSystemConfig,
                 _ => SettingsPickerAction::Consumed,
             },
             PickerAction::Close => SettingsPickerAction::Closed,

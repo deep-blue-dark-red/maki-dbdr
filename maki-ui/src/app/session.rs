@@ -12,7 +12,8 @@ use crate::components::settings_picker::UserSettings;
 use maki_agent::ToolOutput;
 use maki_lua::SessionEndReason;
 use maki_providers::{
-    ContentBlock, Message, Model, RequestOptions, Role, TokenUsage, estimate_message_tokens,
+    ContentBlock, Message, Model, RequestOptions, Role, TokenUsage, cache_guard,
+    estimate_message_tokens,
 };
 use maki_storage::id::MakiId;
 use maki_storage::sessions::{SessionMeta, StoredMode, StoredSubagent};
@@ -250,6 +251,11 @@ impl App {
         self.pending_input = PendingInput::None;
         self.status_bar.clear_flash();
         self.last_esc = None;
+        self.cache_warm = None;
+        self.cache_miss_forced = false;
+        self.cache_miss_reason = None;
+        self.cache_miss_warning = None;
+        self.last_turn_at = None;
         self.restoring = Arc::new(AtomicBool::new(false));
         self.plan_form.reset();
         // The draft this chrome belonged to is gone, and the Lua thread still
@@ -411,6 +417,7 @@ impl App {
         self.fire_session_autocmd("SessionReset", serde_json::json!({}));
         self.lua_event_handle
             .end_session(self.state.session.id, SessionEndReason::Reset);
+        cache_guard::clear(&self.state.session.id.to_string());
         // Swapping the claim is what gives the old session back: the snapshot
         // `checkpoint_now` just queued holds its own clone until it lands.
         let OpenSession { session, claim } = self.blank_session();
@@ -510,6 +517,7 @@ impl App {
         let kept = estimate_message_tokens(self.state.session.messages());
         self.state.context_size = if kept == 0 { 0 } else { baseline + kept };
 
+        cache_guard::clear(&self.state.session.id.to_string());
         self.reset_ui_chrome();
         self.restore_display();
 
@@ -556,6 +564,7 @@ impl App {
         self.apply_stored_permissions(&open.session.meta);
         self.state = SessionState::from_session(open, model, &self.storage);
         if previous != self.state.session.id {
+            cache_guard::clear(&previous.to_string());
             self.lua_event_handle
                 .end_session(previous, SessionEndReason::Load);
         }

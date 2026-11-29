@@ -255,6 +255,7 @@ impl App {
         self.start_turn_timer();
         self.last_done_info = None;
         self.cache_miss_forced = false;
+        self.cache_miss_reason = None;
         self.cache_miss_warning = None;
         self.fire_session_autocmd("TurnStart", serde_json::json!({ "text": display }));
         if !display.is_empty() || !input.images.is_empty() {

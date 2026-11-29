@@ -133,6 +133,10 @@ const FLASH_PLAN_ACTION_FAILED: &str = "That plan action did not run";
 const FLASH_PLAN_FORM_SLOW: &str = "The plugin host was slow, opened the built-in plan form";
 const FLASH_NO_INSTRUCTION_FILES: &str = "No instruction files loaded";
 const FLASH_NO_AFTER_SOURCES: &str = "No plugins contribute to {{after_instructions}}";
+const CACHE_MISS_REASON_MODEL: &str = "model changed";
+const CACHE_MISS_REASON_THINKING: &str = "thinking level changed";
+const CACHE_MISS_REASON_FAST: &str = "fast mode changed";
+const CACHE_MISS_REASON_MODE: &str = "mode changed";
 /// What both plan waits add on top of the host's own budget. It covers the
 /// request queue a `/reload` or a long tool call holds, plus the executor
 /// getting round to the answer, neither of which the host's deadline starts
@@ -448,9 +452,13 @@ pub struct App {
     pub(super) stats_modal: StatsModal,
     /// Warning shown when a cache miss is likely (see `cache_miss_risk`).
     pub(super) cache_miss_warning: Option<String>,
-    /// Set when the model or thinking level changed, so the next turn will
-    /// miss the provider's prompt cache no matter how recent the last one was.
+    /// Set when the model, thinking level, mode, fast toggle, or outbound cache
+    /// guard guarantees the next turn will miss the provider's prompt cache no
+    /// matter how recent the last one was.
     pub(crate) cache_miss_forced: bool,
+    /// Human-readable reason shown in `CacheMissPrompt` when `cache_miss_forced`
+    /// is set.
+    pub(crate) cache_miss_reason: Option<String>,
     /// Message parked behind the cache-miss y/n confirm.
     pub(super) cache_miss_prompt: CacheMissPrompt,
     /// Anchor for the *whole* user-facing turn, spanning every internal
@@ -636,6 +644,7 @@ impl App {
             stats_modal: StatsModal::new(),
             cache_miss_warning: None,
             cache_miss_forced: false,
+            cache_miss_reason: None,
             cache_miss_prompt: CacheMissPrompt::new(),
             turn_start: None,
             round_start: None,
@@ -727,11 +736,17 @@ impl App {
             return;
         }
         let previous_spec = std::mem::replace(&mut self.announced_model_spec, spec);
-        self.cache_miss_forced = true;
+        self.mark_cache_miss(CACHE_MISS_REASON_MODEL);
         self.fire_session_autocmd(
             "ModelChanged",
             serde_json::json!({ "model": self.model_state(), "previous_spec": previous_spec }),
         );
+    }
+
+    pub(crate) fn mark_cache_miss(&mut self, reason: impl Into<String>) {
+        self.cache_miss_forced = true;
+        self.cache_miss_reason = Some(reason.into());
+        self.update_cache_miss_warning();
     }
 
     /// Takes the spelling `maki.model.set` accepts, which is what the
@@ -750,7 +765,9 @@ impl App {
             .map_err(str::to_owned)?
             .clamped(&self.state.model);
         self.state.thinking = thinking;
-        self.cache_miss_forced |= thinking != previous;
+        if thinking != previous {
+            self.mark_cache_miss(CACHE_MISS_REASON_THINKING);
+        }
         if let Err(e) = set_cwd_thinking(&self.storage, &self.state.session.cwd, thinking.into()) {
             tracing::warn!(error = %e, cwd = %self.state.session.cwd, "failed to record the folder's last thinking level");
         }
@@ -762,7 +779,11 @@ impl App {
         if fast && !model.supports_fast() && !model.fast_pending() {
             return Err(FAST_UNSUPPORTED_MSG.into());
         }
+        let previous = self.state.fast;
         self.state.set_fast(fast);
+        if self.state.fast != previous {
+            self.mark_cache_miss(CACHE_MISS_REASON_FAST);
+        }
         Ok(())
     }
 
@@ -1061,6 +1082,7 @@ impl App {
             idle_minutes: cfg.cache_miss_warning_timeout_minutes,
             token_threshold: threshold,
             cost_threshold,
+            reason: self.cache_miss_reason.clone(),
         })
     }
 
@@ -1680,6 +1702,17 @@ impl App {
                         self.status_bar.flash("Spinner enabled".into());
                     } else {
                         self.status_bar.flash("Spinner disabled".into());
+                    }
+                    vec![]
+                }
+                SettingsPickerAction::ToggleKeepCacheWarm(val) => {
+                    let mut settings = UserSettings::load();
+                    settings.keep_cache_warm = val;
+                    settings.save();
+                    if val {
+                        self.status_bar.flash("Cache keep-warm enabled".into());
+                    } else {
+                        self.status_bar.flash("Cache keep-warm disabled".into());
                     }
                     vec![]
                 }
@@ -2363,21 +2396,41 @@ impl App {
     }
 
     fn handle_agent_event(&mut self, envelope: Envelope) -> Vec<Action> {
-        if let AgentEvent::CacheKeptWarm { cache_read, ping } = envelope.event {
-            self.cache_warm = Some(CacheWarmPing {
-                at: Instant::now(),
-                cache_read,
-                ping,
-            });
-            if cache_read > 0 {
+        if let AgentEvent::CacheKeptWarm {
+            cache_read,
+            ping,
+            drift_reason,
+        } = envelope.event
+        {
+            if drift_reason.is_none() {
+                self.cache_warm = Some(CacheWarmPing {
+                    at: Instant::now(),
+                    cache_read,
+                    ping,
+                });
+            }
+            if let Some(reason) =
+                crate::agent::keepwarm::miss_notification(cache_read, ping, drift_reason.as_deref())
+            {
+                self.mark_cache_miss(reason.clone());
+                self.status_bar.flash_styled(
+                    format!("⚠ cache miss likely ({reason})"),
+                    theme::current().status_retry_error,
+                );
+            } else {
+                if self
+                    .cache_miss_reason
+                    .as_deref()
+                    .is_some_and(crate::agent::keepwarm::is_cold_ping_reason)
+                {
+                    self.cache_miss_forced = false;
+                    self.cache_miss_reason = None;
+                }
+                self.last_turn_at = Some(Instant::now());
+                self.update_cache_miss_warning();
                 self.status_bar.flash_styled(
                     format!("kv-cache-warm ping sent ({ping}/{WARM_MAX_PINGS})"),
                     theme::current().tool_success,
-                );
-            } else {
-                self.status_bar.flash_styled(
-                    format!("⚠ cache warm miss ({ping}/{WARM_MAX_PINGS})"),
-                    theme::current().status_retry_error,
                 );
             }
             return vec![];

@@ -179,6 +179,7 @@ fn read_config() -> UserSettings {
                 "disabled_plugin" => settings.disabled_plugins.push(val.to_string()),
                 "enabled_plugin" => settings.enabled_plugins.push(val.to_string()),
                 "global_sessions" => settings.global_sessions = val.parse().unwrap_or(false),
+                "keep_cache_warm" => settings.keep_cache_warm = val.parse().unwrap_or(false),
                 "spinner_enabled" => settings.spinner_enabled = val.parse().unwrap_or(true),
                 "spinner_style" => settings.spinner_style = val.to_string(),
                 "override_expand_string" => {
@@ -262,6 +263,7 @@ pub fn save_config(settings: &UserSettings) {
     lines.push(format!("show_reasoning = {}", settings.show_reasoning));
     lines.push(format!("show_token_stats = {}", settings.show_token_stats));
     lines.push(format!("global_sessions = {}", settings.global_sessions));
+    lines.push(format!("keep_cache_warm = {}", settings.keep_cache_warm));
     lines.push(format!("spinner_enabled = {}", settings.spinner_enabled));
     lines.push(format!("spinner_style = {}", settings.spinner_style));
     if let Some(ref cmd) = settings.log_command {
@@ -372,6 +374,7 @@ mod tests {
             "disabled_plugin",
             "enabled_plugin",
             "global_sessions",
+            "keep_cache_warm",
             "spinner_enabled",
             "spinner_style",
             "override_expand_string",
@@ -487,6 +490,19 @@ mod tests {
         let loaded = load_config();
         assert_eq!(loaded.disabled_plugins, ["status".to_owned()]);
         assert_eq!(loaded.enabled_plugins, ["cronjob".to_owned()]);
+
+        UserSettings::default().save();
+    }
+
+    #[test]
+    fn keep_cache_warm_defaults_off_and_round_trips() {
+        assert!(!UserSettings::default().keep_cache_warm);
+        let settings = UserSettings {
+            keep_cache_warm: true,
+            ..Default::default()
+        };
+        settings.save();
+        assert!(load_config().keep_cache_warm);
 
         UserSettings::default().save();
     }

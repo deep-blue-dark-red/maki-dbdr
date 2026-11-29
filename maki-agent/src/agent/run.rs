@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use smol::Timer;
 use tracing::{error, info, warn};
 
+use maki_providers::cache_guard::{self, CacheDrift, DriftReason};
 use maki_providers::provider::Provider;
 use maki_providers::{
     ContentBlock, ContextGauge, IMAGE_PLACEHOLDER, ImageSource, Message, Model, RequestOptions,
@@ -95,6 +96,19 @@ pub struct ModelSlot {
 pub struct RunContext {
     pub system: String,
     pub tools: RequestTools,
+}
+
+/// Exact prefix and request knobs the last completed turn sent, so idle
+/// cache keep-alive replays the same cache bucket instead of drifting on
+/// `thinking`, `fast`, `mode`, `workflow`, or supervisor tools.
+pub struct WarmRequest {
+    pub model_spec: String,
+    pub system: String,
+    pub tools: Value,
+    pub opts: RequestOptions,
+    /// Wall-monotonic instant when the API response that established this
+    /// prefix was received, used to anchor the next keep-warm deadline.
+    pub received_at: Instant,
 }
 
 /// Renders a [`RunContext`]. The frontend owns it because only it knows how
@@ -189,6 +203,7 @@ pub struct Agent<'h> {
     /// run's turn number says nothing about how often it was truncated.
     truncated_in_a_row: u32,
     supervisor: Option<WorkerLink>,
+    last_request: Option<WarmRequest>,
 }
 
 impl<'h> Agent<'h> {
@@ -236,7 +251,12 @@ impl<'h> Agent<'h> {
             stop_continuations: 0,
             truncated_in_a_row: 0,
             supervisor: None,
+            last_request: None,
         }
+    }
+
+    pub fn take_last_request(&mut self) -> Option<WarmRequest> {
+        self.last_request.take()
     }
 
     /// Lets the run follow the frontend's model picker. Slot and builder come
@@ -499,7 +519,15 @@ impl<'h> Agent<'h> {
 
         let mut first_byte_at = None;
         let mut api_error_count = 0u32;
-        let response = match stream_with_retry(
+        let is_main = self.audience.contains(ToolAudience::MAIN);
+        let record_guard = is_main
+            .then(|| {
+                self.session_id
+                    .as_ref()
+                    .map(|s| cache_guard::record(s.as_str()))
+            })
+            .flatten();
+        let stream_result = stream_with_retry(
             StreamRequest {
                 provider: &*self.provider,
                 model: &self.model,
@@ -517,11 +545,19 @@ impl<'h> Agent<'h> {
             &mut first_byte_at,
             &mut api_error_count,
         )
-        .await
-        {
+        .await;
+        drop(record_guard);
+        let response = match stream_result {
             Ok(r) => {
                 self.reauth_attempts = 0;
                 self.overflow_recoveries = 0;
+                self.last_request = Some(WarmRequest {
+                    model_spec: self.model.spec(),
+                    system,
+                    tools,
+                    opts: self.opts,
+                    received_at: Instant::now(),
+                });
                 r
             }
             Err(StreamError::Cancelled { streamed }) => {
@@ -555,20 +591,38 @@ impl<'h> Agent<'h> {
             self.turn_state.record_first_byte(turn_idx, at);
         }
         self.turn_state.record_api_errors(turn_idx, api_error_count);
+        let outbound_drift = is_main
+            .then(|| {
+                self.session_id
+                    .as_ref()
+                    .and_then(|s| cache_guard::take_last_drift(s.as_str()))
+            })
+            .flatten();
         if let Some(expected) = self
             .turn_state
             .record_prompt_usage(turn_idx, &response.usage)
         {
             let actual = response.usage.cache_read;
+            let drift = outbound_drift.as_ref().map(CacheDrift::summary);
             warn!(
                 self.num_turns,
                 expected,
                 actual,
                 delta = expected.saturating_sub(actual),
+                drift = ?drift,
                 "cache miss detected (expected - actual >= {}); \
                  history may have changed or the cache expired (>5 min)",
                 super::turn_state::CACHE_MISS_DEVIANCE
             );
+        }
+        if let Some(drift) = outbound_drift
+            && drift.reasons.contains(&DriftReason::MissingCacheControl)
+        {
+            let _ = self.event_tx.send(AgentEvent::CacheKeptWarm {
+                cache_read: 0,
+                ping: 0,
+                drift_reason: Some(drift.summary()),
+            });
         }
 
         let has_tools = response.message.has_tool_calls();
@@ -1164,6 +1218,12 @@ impl<'h> Agent<'h> {
             &request_system(&self.system, self.mcp.as_ref()),
             request_tools(&self.tools, self.mcp.as_ref()).as_ref(),
         );
+        self.last_request = None;
+        if self.audience.contains(ToolAudience::MAIN)
+            && let Some(sid) = &self.session_id
+        {
+            cache_guard::clear(sid.as_str());
+        }
         let context_size_after = self.gauge.size();
         let carry_from = self.history.len().saturating_sub(carry_len);
         self.rollback_len = carry_from;

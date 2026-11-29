@@ -134,7 +134,7 @@ impl From<StreamError> for AgentError {
 /// cannot climb down from.
 ///
 /// [`compaction::reserved`]: super::compaction::reserved
-fn planned_output(model: &Model, opts: RequestOptions, budget: u32, prompt: u32) -> u32 {
+pub fn planned_output(model: &Model, opts: RequestOptions, budget: u32, prompt: u32) -> u32 {
     let thinking_room = opts
         .thinking
         .reserved_thinking(model)

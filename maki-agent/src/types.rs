@@ -697,6 +697,9 @@ pub enum AgentEvent {
         /// 1-based ping count for the current idle stretch; a completed run
         /// restarts the count.
         ping: u32,
+        /// Outbound cache-guard reason when the ping was aborted because the
+        /// request was guaranteed to miss the prompt cache.
+        drift_reason: Option<String>,
     },
     Done {
         usage: TokenUsage,

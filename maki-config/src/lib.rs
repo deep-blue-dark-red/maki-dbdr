@@ -784,7 +784,6 @@ pub struct AgentFileConfig {
     pub compaction_instructions: Option<String>,
     pub post_compaction_instructions: Option<String>,
     pub stale_read_check: Option<bool>,
-    pub keep_cache_warm: Option<bool>,
     pub rtk: Option<bool>,
     pub rstring: Option<bool>,
     pub supervisor: Option<bool>,
@@ -812,7 +811,6 @@ impl AgentFileConfig {
             compaction_instructions,
             post_compaction_instructions,
             stale_read_check,
-            keep_cache_warm,
             rtk,
             rstring,
             supervisor,
@@ -1531,12 +1529,6 @@ pub struct AgentConfig {
 
     #[config(
         default = true,
-        desc = "While a session is idle, replay the conversation in a tiny side request every 30 seconds so the provider's prompt cache outlives its TTL"
-    )]
-    pub keep_cache_warm: bool,
-
-    #[config(
-        default = true,
         desc = "Rewrite bash commands with [rtk](https://github.com/rtk-ai/rtk) when it is installed"
     )]
     pub rtk: bool,
@@ -1628,7 +1620,6 @@ impl AgentConfig {
             compaction_instructions: file.compaction_instructions,
             post_compaction_instructions: file.post_compaction_instructions,
             stale_read_check: file.stale_read_check.unwrap_or(true),
-            keep_cache_warm: file.keep_cache_warm.unwrap_or(true),
             supervisor: file.supervisor.unwrap_or(false),
             supervisor_model: file.supervisor_model,
             supervisor_batch_turns: file
@@ -3093,21 +3084,6 @@ mod tests {
             "overlay wins"
         );
         assert_eq!(base.ui.flash_duration_ms, Some(2000), "base preserved");
-    }
-
-    #[test]
-    fn keep_cache_warm_defaults_on_and_overrides_off() {
-        let config = AgentConfig::from_file(AgentFileConfig::default(), false);
-        assert!(config.keep_cache_warm, "default on");
-
-        let config = AgentConfig::from_file(
-            AgentFileConfig {
-                keep_cache_warm: Some(false),
-                ..Default::default()
-            },
-            false,
-        );
-        assert!(!config.keep_cache_warm);
     }
 
     #[test]

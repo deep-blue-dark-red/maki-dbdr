@@ -8930,6 +8930,7 @@ fn idle_large_context_confirms_before_sending() {
             idle_minutes: maki_config::DEFAULT_CACHE_MISS_TIMEOUT_MINUTES,
             token_threshold: 100_000,
             cost_threshold: maki_config::DEFAULT_CACHE_MISS_COST_THRESHOLD,
+            reason: None,
         },
     );
     let actions = app.update(Msg::Key(key(KeyCode::Char('y'))));
@@ -8988,6 +8989,79 @@ fn model_change_forces_the_cache_miss_confirm() {
         app.submit_prompt(queued_msg("hi")),
         SubmitOutcome::Confirm
     ));
+}
+
+#[test]
+fn keepwarm_outbound_drift_opens_cache_miss_confirm_with_reason() {
+    const DRIFT: &str = "`thinking` changed";
+    let mut app = test_app();
+    app.state.context_size = 150_000;
+    app.last_turn_at = Some(std::time::Instant::now());
+    assert!(app.cache_miss_risk().is_none());
+
+    app.update(Msg::Agent(Box::new(Envelope {
+        run_id: RESTORE_RUN_ID,
+        subagent: None,
+        event: AgentEvent::CacheKeptWarm {
+            cache_read: 0,
+            ping: 1,
+            drift_reason: Some(DRIFT.into()),
+        },
+    })));
+
+    assert!(app.cache_miss_forced);
+    assert!(app.cache_warm.is_none());
+    assert!(matches!(
+        app.submit_prompt(queued_msg("continue")),
+        SubmitOutcome::Confirm
+    ));
+    assert!(app.cache_miss_prompt.is_open());
+    let rendered: String = app
+        .cache_miss_prompt
+        .build_lines()
+        .iter()
+        .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
+        .collect();
+    assert!(rendered.contains("cache miss guaranteed"), "{rendered}");
+    assert!(rendered.contains(DRIFT), "{rendered}");
+}
+
+#[test]
+fn warm_hit_clears_cold_ping_miss_and_session_reset_clears_cache_state() {
+    let mut app = test_app();
+    app.state.context_size = 150_000;
+    app.last_turn_at = Some(std::time::Instant::now());
+
+    app.update(Msg::Agent(Box::new(Envelope {
+        run_id: RESTORE_RUN_ID,
+        subagent: None,
+        event: AgentEvent::CacheKeptWarm {
+            cache_read: 0,
+            ping: 1,
+            drift_reason: None,
+        },
+    })));
+    assert!(app.cache_miss_forced);
+    assert!(app.cache_warm.is_some());
+
+    app.update(Msg::Agent(Box::new(Envelope {
+        run_id: RESTORE_RUN_ID,
+        subagent: None,
+        event: AgentEvent::CacheKeptWarm {
+            cache_read: 120_000,
+            ping: 2,
+            drift_reason: None,
+        },
+    })));
+    assert!(!app.cache_miss_forced);
+    assert!(app.cache_miss_reason.is_none());
+
+    app.mark_cache_miss("model changed");
+    app.reset_session();
+    assert!(!app.cache_miss_forced);
+    assert!(app.cache_miss_reason.is_none());
+    assert!(app.cache_warm.is_none());
+    assert!(app.last_turn_at.is_none());
 }
 
 #[test]

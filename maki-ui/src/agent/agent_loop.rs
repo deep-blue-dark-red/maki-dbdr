@@ -22,7 +22,7 @@ use maki_agent::{
 use maki_config::ModelPolicy;
 use maki_lua::EventHandle;
 use maki_providers::{
-    AgentError, ContextGauge, Message, Model, RequestOptions, StreamResponse,
+    AgentError, ContextGauge, Message, Model, StreamResponse, adapt_images_for_model, cache_guard,
     estimate_prompt_tokens,
 };
 use maki_storage::id::SessionRef;
@@ -33,6 +33,7 @@ use super::ModelSlot;
 use super::keepwarm::{self, WarmOutcome, warm_messages};
 use super::run_cancels::RunCancels;
 use super::shared_queue::{self, QueueReceiver, QueueRun};
+use crate::components::settings_picker::UserSettings;
 
 fn base_tools(
     vars: &Vars,
@@ -111,6 +112,7 @@ pub(super) struct AgentLoop {
     lua_handle: EventHandle,
     subagent_cancels: Arc<CancelMap<String>>,
     model_policy: Arc<ModelPolicy>,
+    warm_request: Option<agent::WarmRequest>,
 }
 
 impl AgentLoop {
@@ -163,6 +165,7 @@ impl AgentLoop {
             lua_handle,
             subagent_cancels,
             model_policy,
+            warm_request: None,
         }
     }
 
@@ -205,21 +208,25 @@ impl AgentLoop {
                 Wake::Queue(Err(_)) => return,
                 Wake::Queue(Ok(())) => {}
                 Wake::Warm => {
+                    let mut failed_at = None;
                     match self.keep_warm(warm_pings + 1).await {
                         WarmOutcome::Sent(cache_read) => {
                             warm_pings += 1;
                             warm_misses = if cache_read == 0 { warm_misses + 1 } else { 0 };
                         }
-                        WarmOutcome::Failed => warm_pings += 1,
+                        WarmOutcome::Failed => {
+                            warm_pings += 1;
+                            failed_at = Some(Instant::now());
+                        }
                         WarmOutcome::StandDown => warm_stop = true,
                     }
                     warm_stop = warm_stop || warm_misses >= keepwarm::WARM_MAX_MISSES;
-                    next_warm = self.warm_deadline(warm_pings, warm_stop);
+                    next_warm = self.warm_deadline(warm_pings, warm_stop, failed_at);
                     if next_warm.is_none() && !warm_stop {
                         warn!(
                             pings = warm_pings,
                             max = keepwarm::WARM_MAX_PINGS,
-                            "cache keep-alive budget spent; standing down until the next run"
+                            "cache keep-alive standing down until the next run"
                         );
                     }
                 }
@@ -231,6 +238,7 @@ impl AgentLoop {
                 let slots = self.lua_handle.collect_prompt_slots_async().await;
                 self.publish_btw_prompts(&slots);
             }
+            let prev_api_at = self.warm_request.as_ref().map(|req| req.received_at);
             let mut last_run_id = None;
             while let Some(mut run) = self.queue.pop_run() {
                 let Some(run_id) = run.drop_cancelled(self.cancels.min_run_id()) else {
@@ -240,13 +248,16 @@ impl AgentLoop {
                 self.process_run(run, run_id).await;
             }
             if let Some(run_id) = last_run_id {
-                // The run just rewrote the cache's newest prefix, so the clock
-                // and the ping budget restart from it rather than from the
-                // last ping.
-                warm_pings = 0;
-                warm_misses = 0;
-                warm_stop = false;
-                next_warm = self.warm_deadline(warm_pings, warm_stop);
+                let cur_api_at = self.warm_request.as_ref().map(|req| req.received_at);
+                if cur_api_at.is_some() && cur_api_at != prev_api_at {
+                    // Only a real turn that received a fresh API response resets
+                    // the ping budget; side runs (`/rename`, `/checkpoint`) or
+                    // cancelled turns leave the last API anchor intact.
+                    warm_pings = 0;
+                    warm_misses = 0;
+                    warm_stop = false;
+                }
+                next_warm = self.warm_deadline(warm_pings, warm_stop, None);
                 let event_tx = EventSender::new(self.agent_tx.clone(), run_id);
                 self.queue
                     .publish_if_empty(|| event_tx.try_send(AgentEvent::QueueDrained));
@@ -254,12 +265,21 @@ impl AgentLoop {
         }
     }
 
-    /// Arms the next ping `WARM_INTERVAL` out while keep-warm is on, the
-    /// `WARM_MAX_PINGS` budget for this idle stretch lasts, and nothing
-    /// stood the stretch down.
-    fn warm_deadline(&self, pings: u32, stop: bool) -> Option<Instant> {
-        keepwarm::warm_scheduled(self.config.keep_cache_warm, pings, stop)
-            .then(|| Instant::now() + keepwarm::WARM_INTERVAL)
+    /// Arms the next ping anchored to `warm_request.received_at` (when the
+    /// last API response landed) while keep-warm is on, a prior turn warmed
+    /// this model, the model is eligible, the cache is not already stale, the
+    /// `WARM_MAX_PINGS` budget lasts, and nothing stood the stretch down.
+    fn warm_deadline(&self, pings: u32, stop: bool, failed_at: Option<Instant>) -> Option<Instant> {
+        let slot = self.model_slot.load();
+        let req = self
+            .warm_request
+            .as_ref()
+            .filter(|req| req.model_spec == slot.model.spec())?;
+        let enabled = UserSettings::load().keep_cache_warm;
+        if !keepwarm::warm_scheduled(enabled, &slot.model, pings, stop) {
+            return None;
+        }
+        keepwarm::next_deadline(req.received_at, Instant::now(), failed_at)
     }
 
     /// Replays the current conversation as a tiny side request so the
@@ -267,20 +287,41 @@ impl AgentLoop {
     /// discarded: nothing lands in history, ledger, or turn stats. A prompt
     /// arriving mid-ping aborts it, and dropping a read-only request loses
     /// nothing.
-    async fn keep_warm(&self, ping: u32) -> WarmOutcome {
-        let snapshot = warm_messages(self.history.as_slice());
-        let slots = self.lua_handle.collect_prompt_slots_async().await;
-        let system = self.system_prompt(&slots);
+    async fn keep_warm(&mut self, ping: u32) -> WarmOutcome {
+        if !UserSettings::load().keep_cache_warm {
+            return WarmOutcome::StandDown;
+        }
         let slot = self.model_slot.load();
-        let base = base_tools(
-            &self.vars,
-            &slot.model,
-            &self.config,
-            self.mcp.is_some(),
-            false,
-        );
-        let tools = agent::request_tools(&base, self.mcp.as_ref());
-        let prompt_tokens = estimate_prompt_tokens(&snapshot, &system, &tools);
+        if !keepwarm::model_eligible(&slot.model) {
+            return WarmOutcome::StandDown;
+        }
+        let Some(req) = self.warm_request.as_ref() else {
+            return WarmOutcome::StandDown;
+        };
+        if req.received_at.elapsed() >= keepwarm::WARM_STALE_AFTER {
+            warn!(
+                elapsed_secs = req.received_at.elapsed().as_secs(),
+                "cache keep-alive stood down: last API response already past TTL"
+            );
+            return WarmOutcome::StandDown;
+        }
+        if req.model_spec != slot.model.spec() {
+            let reason = format!(
+                "model changed ({} -> {})",
+                req.model_spec,
+                slot.model.spec()
+            );
+            EventSender::new(self.agent_tx.clone(), crate::app::RESTORE_RUN_ID).try_send(
+                AgentEvent::CacheKeptWarm {
+                    cache_read: 0,
+                    ping,
+                    drift_reason: Some(reason),
+                },
+            );
+            return WarmOutcome::StandDown;
+        }
+        let snapshot = warm_messages(self.history.as_slice());
+        let prompt_tokens = estimate_prompt_tokens(&snapshot, &req.system, &req.tools);
         if !keepwarm::warm_due(prompt_tokens) {
             warn!(
                 prompt_tokens,
@@ -289,16 +330,31 @@ impl AgentLoop {
             return WarmOutcome::StandDown;
         }
 
-        let (event_tx, event_rx) = flume::unbounded();
-        let ping_request = slot.provider.stream_message(
+        let opts = req.opts.clamped(&slot.model);
+        let budget = agent::planned_output(
             &slot.model,
-            &snapshot,
-            &system,
-            &tools,
-            &event_tx,
-            RequestOptions::default(),
-            Some(&self.session_id),
+            opts,
+            self.config.max_turn_output,
+            prompt_tokens.max(self.gauge.size()),
         );
+        let fitted = slot.model.with_turn_output(budget);
+
+        let _verify = cache_guard::verify_only(self.session_id.as_str());
+        let (event_tx, event_rx) = flume::unbounded();
+        let ping_request = async {
+            let adapted = adapt_images_for_model(&fitted, &snapshot).await;
+            slot.provider
+                .stream_message(
+                    &fitted,
+                    &adapted,
+                    &req.system,
+                    &req.tools,
+                    &event_tx,
+                    opts,
+                    Some(&self.session_id),
+                )
+                .await
+        };
         enum PingRace {
             Ping(Result<StreamResponse, AgentError>),
             Prompt,
@@ -313,6 +369,9 @@ impl AgentLoop {
         let _events = event_rx;
         match outcome {
             PingRace::Ping(Ok(response)) => {
+                if let Some(req) = &mut self.warm_request {
+                    req.received_at = Instant::now();
+                }
                 warn!(
                     model = %slot.model.id,
                     cache_read = response.usage.cache_read,
@@ -323,6 +382,7 @@ impl AgentLoop {
                     AgentEvent::CacheKeptWarm {
                         cache_read: response.usage.cache_read,
                         ping,
+                        drift_reason: None,
                     },
                 );
                 if response.usage.cache_read == 0 {
@@ -332,6 +392,22 @@ impl AgentLoop {
                     );
                 }
                 WarmOutcome::Sent(response.usage.cache_read)
+            }
+            PingRace::Ping(Err(AgentError::CacheDrift { reason })) => {
+                warn!(
+                    model = %slot.model.id,
+                    reason = %reason,
+                    ping,
+                    "cache keep-alive aborted: outbound cache drift detected"
+                );
+                EventSender::new(self.agent_tx.clone(), crate::app::RESTORE_RUN_ID).try_send(
+                    AgentEvent::CacheKeptWarm {
+                        cache_read: 0,
+                        ping,
+                        drift_reason: Some(reason),
+                    },
+                );
+                WarmOutcome::StandDown
             }
             PingRace::Ping(Err(e)) => {
                 warn!(error = %e, model = %slot.model.id, ping, "cache keep-alive failed");
@@ -454,7 +530,7 @@ impl AgentLoop {
             cancel,
             context_size: self.gauge.size(),
         };
-        agent::compact(
+        let result = agent::compact(
             &*provider,
             &model,
             &mut self.history,
@@ -468,7 +544,12 @@ impl AgentLoop {
             instructions,
             self.timeouts.retry,
         )
-        .await
+        .await;
+        if result.is_ok() {
+            self.warm_request = None;
+            cache_guard::clear(self.session_id.as_str());
+        }
+        result
     }
 
     /// `/checkpoint`: a re-anchoring summary without compaction's history
@@ -592,6 +673,9 @@ impl AgentLoop {
         .with_mcp(self.mcp.clone());
 
         let result = agent.run(input).await;
+        if let Some(req) = agent.take_last_request() {
+            self.warm_request = Some(req);
+        }
         drop(agent);
         result
     }

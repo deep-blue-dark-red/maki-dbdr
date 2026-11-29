@@ -25,6 +25,9 @@ pub(crate) struct Risk {
     pub idle_minutes: u64,
     pub token_threshold: u32,
     pub cost_threshold: f64,
+    /// Specific cause when a cache miss is known (e.g. outbound cache guard
+    /// drift, keep-alive miss, or a model/thinking/mode switch).
+    pub reason: Option<String>,
 }
 
 impl Overlay for CacheMissPrompt {
@@ -74,12 +77,23 @@ impl CacheMissPrompt {
         };
         let dim = |s: String| Span::styled(s, t.tool_dim);
         let hot = |s: String| Span::styled(s, warn);
-        vec![
+        let headline = if risk.reason.is_some() {
+            "  cache miss guaranteed — the whole context goes out as input"
+        } else {
+            "  cache miss likely — the whole context goes out as input"
+        };
+        let mut lines = vec![
             Line::raw(""),
-            Line::from(Span::styled(
-                "  cache miss likely — the whole context goes out as input",
-                t.tool_dim,
-            )),
+            Line::from(Span::styled(headline, t.tool_dim)),
+        ];
+        if let Some(reason) = &risk.reason {
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                dim("reason: ".into()),
+                hot(reason.clone()),
+            ]));
+        }
+        lines.extend([
             Line::from(vec![
                 Span::raw("  "),
                 dim("resending ".into()),
@@ -102,7 +116,8 @@ impl CacheMissPrompt {
                 Span::styled("Proceed? ", t.tool_dim),
                 Span::styled("y/n", t.item_desc),
             ]),
-        ]
+        ]);
+        lines
     }
 
     pub(crate) fn view(&self, frame: &mut Frame, area: ratatui::prelude::Rect) {
@@ -135,6 +150,7 @@ mod tests {
             idle_minutes: 5,
             token_threshold: 100_000,
             cost_threshold: 0.1,
+            reason: None,
         }
     }
 
@@ -179,5 +195,24 @@ mod tests {
         ));
         assert!(!prompt.is_open());
         assert!(prompt.build_lines().is_empty());
+    }
+
+    #[test]
+    fn explicit_reason_switches_headline_and_renders_cause() {
+        const REASON: &str = "outbound cache guard: `thinking` changed";
+        let mut prompt = CacheMissPrompt::new();
+        prompt.open(
+            QueuedMessage {
+                text: "go".into(),
+                images: vec![],
+            },
+            Risk {
+                reason: Some(REASON.into()),
+                ..risk()
+            },
+        );
+        let rendered = text(&prompt);
+        assert!(rendered.contains("cache miss guaranteed"), "{rendered}");
+        assert!(rendered.contains(REASON), "{rendered}");
     }
 }

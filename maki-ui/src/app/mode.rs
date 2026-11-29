@@ -116,10 +116,14 @@ impl App {
     }
 
     pub(super) fn toggle_mode(&mut self) -> Vec<super::Action> {
+        let previous = self.state.mode;
         match self.state.mode {
             Mode::Build => self.enter_plan(),
             Mode::Plan => self.state.mode = Mode::Build,
         };
+        if self.state.mode != previous {
+            self.mark_cache_miss(super::CACHE_MISS_REASON_MODE);
+        }
         vec![]
     }
 
