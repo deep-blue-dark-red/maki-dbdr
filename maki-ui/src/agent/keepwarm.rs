@@ -30,8 +30,8 @@ pub(crate) const WARM_MAX_MISSES: u32 = 2;
 const WARM_PROMPT: &str = "[keep-alive] Automated cache refresh, not a task. Reply with: ok";
 const COLD_PING_PREFIX: &str = "keep-alive ping ";
 
-/// Providers whose implicit prompt cache has no fixed short TTL eviction window.
-const NO_KEEP_WARM_PROVIDERS: &[&str] = &["google", "google-vertex"];
+const GOOGLE_PROVIDER: &str = "google";
+const GEMINI_ID_PREFIX: &str = "gemini";
 
 /// What one `keep_warm` attempt did.
 pub(super) enum WarmOutcome {
@@ -47,10 +47,12 @@ pub(super) enum WarmOutcome {
 
 /// Google's implicit cache has no fixed short eviction policy like Anthropic's
 /// ephemeral TTL, so periodic idle pings burn tokens without protecting a cache
-/// window.
+/// window. Gateways report Gemini as `Generic`, so the bare id decides too.
 pub(super) fn model_eligible(model: &Model) -> bool {
+    let bare_id = model.id.rsplit('/').next().unwrap_or(&model.id);
     model.family != ModelFamily::Gemini
-        && !NO_KEEP_WARM_PROVIDERS.contains(&model.provider.as_ref())
+        && !bare_id.starts_with(GEMINI_ID_PREFIX)
+        && model.provider.as_ref() != GOOGLE_PROVIDER
 }
 
 /// Turns a keep-warm outcome into the warning reason shown in the
@@ -164,12 +166,24 @@ mod tests {
 
     #[test_case("google", ModelFamily::Gemini, false ; "native_google")]
     #[test_case("google", ModelFamily::Generic, false ; "google_provider_other_family")]
-    #[test_case("google-vertex", ModelFamily::Generic, false ; "google_vertex")]
     #[test_case("aperture", ModelFamily::Gemini, false ; "aperture_gemini")]
     #[test_case("anthropic", ModelFamily::Claude, true ; "anthropic")]
     #[test_case("openai", ModelFamily::Gpt, true ; "openai")]
     fn model_eligibility_skips_google(provider: &str, family: ModelFamily, expected: bool) {
         let model = test_model(provider, family);
+        assert_eq!(model_eligible(&model), expected);
+    }
+
+    /// Gateways stamp `Generic` on every model, so the id is what says Gemini.
+    #[test_case("openrouter", "google/gemini-3.8-flash", false ; "openrouter_gemini")]
+    #[test_case("copilot", "gemini-3-pro-preview", false ; "copilot_gemini")]
+    #[test_case("requesty", "google/gemini-4-neon", false ; "requesty_gemini")]
+    #[test_case("openrouter", "anthropic/claude-sonnet-5", true ; "openrouter_claude")]
+    fn model_eligibility_skips_proxied_gemini(provider: &str, id: &str, expected: bool) {
+        let model = Model {
+            id: id.into(),
+            ..test_model(provider, ModelFamily::Generic)
+        };
         assert_eq!(model_eligible(&model), expected);
     }
 
