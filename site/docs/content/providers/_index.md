@@ -38,6 +38,8 @@ base_url = "http://xxxx:1234/v1"
 
 The built-in provider still owns the slug, so `protocol`, `api_key_env`, `discover_models` and `models` are ignored with a warning. Use a custom slug if you need those.
 
+Catalog-backed slugs such as `tencent-token-plan` take the same override. It wins over the endpoint published in models.dev.
+
 ## Built-in Providers
 
 ### Anthropic

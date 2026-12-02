@@ -25,3 +25,5 @@ bench/results/
 # into the shipped archives (.github/scripts/fetch-rose-native.sh). Never committed:
 # it is a build artifact, present only inside a release run's workspace.
 /lib/
+/.grants
+/refactor-rational-utility-grant-state.json
